@@ -3,11 +3,13 @@
 //
 //   share sheet        a lone `.dshgo` file or a share link → the share-code
 //                      importer (as if opened); a hosted conversation link →
-//                      its replay; anything else → 新对话 with the text and
-//                      attachments in the composer, not sent
+//                      its replay; a lone character card → 酒馆; anything
+//                      else → 新对话 with the text and attachments in the
+//                      composer, not sent
 //   launcher shortcut  新对话 / 语音输入 → 新对话 (listening) · a recent
 //                      conversation → that conversation, on its host
 //   Quick Settings     新对话
+//   pet screenshot     新对话 with the image attached, focused and unsent
 //   a file opened with the app that no feature claims → 新对话 with it attached
 //
 // and keeps the launcher's recent conversations current. Bridges:
@@ -18,6 +20,7 @@
 // onboarding they are held, natively and in the bridges.
 
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -26,12 +29,14 @@ import '../../l10n/l10n.dart';
 import '../../links/app_links.dart';
 import '../../links/launcher_entries.dart';
 import '../../links/share_intake.dart';
+import '../../state/android_features.dart';
 import '../../state/attachments.dart';
 import '../../state/compose_inbox.dart';
 import '../../state/draft_store.dart';
 import '../../state/hosts_state.dart';
 import '../../state/sessions_state.dart';
 import '../common/discard_guard.dart';
+import '../tavern/tavern_intake.dart';
 
 /// Draws nothing. Put it once in the home shell's stack, next to [LinkHost].
 class SystemEntryHost extends ConsumerStatefulWidget {
@@ -84,14 +89,39 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
       ref.read(appLinksProvider).add(link.appLink);
       return;
     }
+    // A lone character card goes to 酒馆.
+    if (share.files case [final file]
+        when share.skipped.isEmpty && await isTavernCardFile(File(file.path), file.name)) {
+      final ui = ref.read(linkRouterProvider).context ?? (mounted ? context : null);
+      if (ui != null && ui.mounted) await openTavernCardFile(ui, ref, File(file.path), file.name);
+      // HarmonyOS's inbox holds the batch until it is used: the card has been read.
+      if (share.consumption case final consumption?) unawaited(consumption.finish());
+      return;
+    }
+    // Android's native side keeps only a few unread shares, dropping the oldest
+    // as the next arrives, with no way to say one is still wanted: read it now.
+    final os = ref.read(operatingSystemProvider);
+    if (os != 'ohos' && os != 'ios') {
+      final request = await ComposeRequest.fromShare(share, heldBytes: _heldDraftBytes);
+      if (mounted) await _compose(request);
+      return;
+    }
+    // HarmonyOS's and iOS's inboxes hold a batch until it is used. Read after
+    // the answer: shares arriving behind an unanswered 「放弃修改？」 wait in the
+    // cache, not in memory.
+    await _showChat();
+    if (!mounted) return ComposeRequest.discardShare(share);
     final request = await ComposeRequest.fromShare(share, heldBytes: _heldDraftBytes);
-    if (mounted) await _compose(request);
+    if (mounted) ref.read(composeInboxProvider.notifier).push(request);
   }
 
   /// Bytes the draft this arrival lands in already holds; share loading checks
   /// the message's whole budget before buffering anything.
   int get _heldDraftBytes {
-    final draft = ref.read(draftStoreProvider).drafts[ref.read(currentSessionProvider) ?? 'new'];
+    // iOS shares always merge into the new-chat draft, even when another
+    // conversation is selected. Its attachments own the pre-read budget.
+    final key = ref.read(operatingSystemProvider) == 'ios' ? 'new' : ref.read(currentSessionProvider) ?? 'new';
+    final draft = ref.read(draftStoreProvider).drafts[key];
     return totalAttachmentBytes(draft?.attachments ?? const []);
   }
 
@@ -102,6 +132,18 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
         // intent can arrive a beat before Flutter hears it is resumed.
         if (voice) await _untilResumed();
         if (mounted) await _compose(ComposeRequest(text: text, voice: voice));
+      case ScreenshotEntry(:final path):
+        final draft = ref.read(draftStoreProvider).drafts['new'];
+        // Reuse share intake's validation and cache cleanup; unlike an opened
+        // file, this copy belongs only to this pending attachment.
+        final request = await ComposeRequest.fromShare(
+          IncomingShare(
+            files: [SharedFile(path: path, name: path.split('/').last)],
+          ),
+          heldBytes: totalAttachmentBytes(draft?.attachments ?? const []),
+        );
+        await _untilResumed();
+        if (mounted) await _compose(request);
       case OpenChatEntry(:final host, :final sessionId):
         if (!await _showChat() || !mounted) return;
         final hosts = ref.read(hostsProvider);
@@ -146,8 +188,12 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
   /// with unsaved edits open, it still lands there, ready for when they're
   /// back.
   Future<void> _compose(ComposeRequest request) async {
-    await _showChat();
-    if (mounted) ref.read(composeInboxProvider.notifier).push(request);
+    final revealed = await _showChat();
+    if (!mounted) return;
+    // Siri dictation needs the visible composer. Keeping an edit page open
+    // cancels this voice request; text and files may still wait in its draft.
+    if (!revealed && request.voice && ref.read(operatingSystemProvider) == 'ios') return;
+    ref.read(composeInboxProvider.notifier).push(request);
   }
 
   /// Back to the chat: pages and sheets above it closed (unsaved edits only

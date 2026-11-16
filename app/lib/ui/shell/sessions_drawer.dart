@@ -1,4 +1,6 @@
-// Structure derived from PiPilot (https://github.com/CikeSeven/pi_pilot), MIT, Copyright (c) 2026 CikeSeven. See THIRD_PARTY_NOTICES.md.
+// SPDX-FileCopyrightText: 2026 CikeSeven
+// SPDX-License-Identifier: MIT
+// See THIRD_PARTY_NOTICES.md.
 
 import 'dart:async';
 
@@ -35,6 +37,7 @@ import '../common/smooth_size.dart';
 import '../common/read_list_status.dart';
 import '../common/status_dot.dart';
 import '../onboarding/local_install.dart';
+import '../modes/mode_switch.dart';
 import '../remote/host_status.dart';
 import '../remote/host_switcher.dart' show showHostSheet;
 import '../remote/network_details_sheet.dart' show showRemoteNetworkDetails;
@@ -44,6 +47,7 @@ import '../share/share_entry.dart';
 import '../theme/app_icons.dart';
 import '../theme/theme.dart';
 import '../web/mode_home.dart';
+import '../workspace/text_prompt.dart';
 import '../workspace/workspace_switcher.dart';
 import '../workspace/workspaces_page.dart';
 import 'adaptive/adaptive_layout.dart' show WindowClass;
@@ -155,21 +159,30 @@ class SessionsDrawer extends ConsumerWidget {
                 // button's edge with the search bar's and the rows'
                 // edges (10).
                 padding: const EdgeInsets.fromLTRB(20, 14, 10, 10),
-                child: Row(
-                  children: [
-                    // On a narrow drawer with large text the lockup gives
-                    // way a little rather than the keys.
-                    const Expanded(
-                      child: Align(
-                        alignment: AlignmentDirectional.centerStart,
-                        child: FittedBox(fit: BoxFit.scaleDown, child: BrandLockup(height: 19)),
+                child: LayoutBuilder(
+                  builder: (context, box) => Row(
+                    children: [
+                      // On a narrow drawer with large text the lockup gives
+                      // way a little rather than the keys.
+                      const Expanded(
+                        child: Align(
+                          alignment: AlignmentDirectional.centerStart,
+                          child: FittedBox(fit: BoxFit.scaleDown, child: BrandLockup(height: 19)),
+                        ),
                       ),
-                    ),
-                    // 网页模式, quietly: the one solid element stays 新对话.
-                    const WebModeKey(),
-                    const SizedBox(width: 8),
-                    NewChatButton(onTap: newChat),
-                  ],
+                      // 模式 and 网页模式, quietly: the one solid element stays 新对话.
+                      const ModeKey(),
+                      const SizedBox(width: 8),
+                      const WebModeKey(tier: GlassTier.pill),
+                      const SizedBox(width: 8),
+                      // When even the lockup's room is not enough, 新对话
+                      // keeps its glyph and lets its words go.
+                      NewChatButton(
+                        onTap: newChat,
+                        compact: NewChatButton.widthOf(context) > box.maxWidth - (36 + 8 + 36 + 8),
+                      ),
+                    ],
+                  ),
                 ),
               ),
       ),
@@ -202,114 +215,97 @@ class SessionsDrawer extends ConsumerWidget {
       child: _SessionList(onClose: onClose, now: now),
     );
 
-    const radius = BorderRadius.only(
-      topRight: Radius.circular(AppShape.xl),
-      bottomRight: Radius.circular(AppShape.xl),
-    );
+    const radius = BorderRadius.only(topRight: Radius.circular(AppShape.xl), bottomRight: Radius.circular(AppShape.xl));
     final content = Material(
-        type: MaterialType.transparency,
-        child: SafeArea(
-          right: false,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              if (short)
-                Expanded(
-                  child: NestedScrollView(
-                    headerSliverBuilder: (context, _) => [
-                      SliverToBoxAdapter(
-                        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: top),
-                      ),
-                    ],
-                    body: list,
-                  ),
-                )
-              else ...[
-                ...top,
-                Expanded(child: list),
-              ],
-              // The action bar lies exactly over the identity bar, which
-              // keeps its size while hidden: same height at any text size.
-              _ReportHeight(
-                height: identityBarHeight,
-                child: Stack(
-                  children: [
-                    AnimatedOpacity(
-                      opacity: selecting ? 0 : 1,
-                      duration: quick,
-                      child: IgnorePointer(
-                        ignoring: selecting,
-                        child: ExcludeSemantics(
-                          excluding: selecting,
-                          child: IdentityBar(
-                            onHost: () => showHostSheet(context, onManage: () => onOpen(DrawerDestination.remote)),
-                            onLocalDetails: () => onOpen(DrawerDestination.engine),
-                            onFeatures: () => onOpen(DrawerDestination.features),
-                            onSettings: () => onOpen(DrawerDestination.settings),
-                            onSettingsHold: () => onOpen(DrawerDestination.settingsSearch),
-                          ),
+      type: MaterialType.transparency,
+      child: SafeArea(
+        right: false,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (short)
+              Expanded(
+                child: NestedScrollView(
+                  headerSliverBuilder: (context, _) => [
+                    SliverToBoxAdapter(
+                      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: top),
+                    ),
+                  ],
+                  body: list,
+                ),
+              )
+            else ...[
+              ...top,
+              Expanded(child: list),
+            ],
+            // The action bar lies exactly over the identity bar, which
+            // keeps its size while hidden: same height at any text size.
+            _ReportHeight(
+              height: identityBarHeight,
+              child: Stack(
+                children: [
+                  AnimatedOpacity(
+                    opacity: selecting ? 0 : 1,
+                    duration: quick,
+                    child: IgnorePointer(
+                      ignoring: selecting,
+                      child: ExcludeSemantics(
+                        excluding: selecting,
+                        child: IdentityBar(
+                          onHost: () => showHostSheet(context, onManage: () => onOpen(DrawerDestination.remote)),
+                          onLocalDetails: () => onOpen(DrawerDestination.engine),
+                          onFeatures: () => onOpen(DrawerDestination.features),
+                          onSettings: () => onOpen(DrawerDestination.settings),
+                          onSettingsHold: () => onOpen(DrawerDestination.settingsSearch),
                         ),
                       ),
                     ),
-                    Positioned.fill(
-                      child: AnimatedSwitcher(
-                        duration: quick,
-                        child: selecting
-                            ? SelectionActionBar(
-                                key: const ValueKey('selecting'),
-                                onMove: () {
-                                  if (ref.read(drawerScopeProvider)?.readOnly == false) {
-                                    moveToFolderFlow(
-                                      context,
-                                      ref,
-                                      ref.read(drawerSelectionProvider)?.toList() ?? const [],
-                                    );
-                                  }
-                                },
-                                onPin: () {
-                                  if (ref.read(drawerScopeProvider)?.readOnly == false) pinSelectionFlow(context, ref);
-                                },
-                                onArchive: () {
-                                  if (ref.read(drawerScopeProvider)?.readOnly == false) {
-                                    archiveSelectionFlow(context, ref);
-                                  }
-                                },
-                                onDelete: () {
-                                  if (ref.read(drawerScopeProvider)?.readOnly == false) {
-                                    unawaited(deleteSelectionFlow(context, ref));
-                                  }
-                                },
-                              )
-                            : const SizedBox.shrink(),
-                      ),
+                  ),
+                  Positioned.fill(
+                    child: AnimatedSwitcher(
+                      duration: quick,
+                      child: selecting
+                          ? SelectionActionBar(
+                              key: const ValueKey('selecting'),
+                              onMove: () {
+                                if (ref.read(drawerScopeProvider)?.readOnly == false) {
+                                  moveToFolderFlow(
+                                    context,
+                                    ref,
+                                    ref.read(drawerSelectionProvider)?.toList() ?? const [],
+                                  );
+                                }
+                              },
+                              onPin: () {
+                                if (ref.read(drawerScopeProvider)?.readOnly == false) pinSelectionFlow(context, ref);
+                              },
+                              onArchive: () {
+                                if (ref.read(drawerScopeProvider)?.readOnly == false) {
+                                  archiveSelectionFlow(context, ref);
+                                }
+                              },
+                              onDelete: () {
+                                if (ref.read(drawerScopeProvider)?.readOnly == false) {
+                                  unawaited(deleteSelectionFlow(context, ref));
+                                }
+                              },
+                            )
+                          : const SizedBox.shrink(),
                     ),
-                  ],
-                ),
+                  ),
+                ],
               ),
-            ],
-          ),
+            ),
+          ],
         ),
-      );
+      ),
+    );
 
     final motion = drawerMotion;
     if (motion == null) {
       return GlassSurface(tier: GlassTier.sheet, borderRadius: radius, child: content);
     }
-    return AnimatedBuilder(
-      animation: motion,
-      child: content,
-      builder: (context, child) {
-        // 滑动中的面板不做背景模糊:玻璃每帧重新采样它背后的聊天内容,中低端
-        // 机上就是掉帧的主因。停稳(0 / 1)时再恢复玻璃。
-        final moving = motion.value > 0.0 && motion.value < 1.0;
-        return GlassSurface(
-          tier: GlassTier.sheet,
-          borderRadius: radius,
-          blur: moving ? false : null,
-          child: child,
-        );
-      },
-    );
+    return SlidingGlass(motion: motion, tier: GlassTier.sheet, borderRadius: radius, child: content);
   }
 }
 
@@ -346,9 +342,25 @@ class _RenderReportHeight extends RenderProxyBox {
 
 /// "新对话": the drawer's one solid primary element, a 36dp pill.
 class NewChatButton extends StatelessWidget {
-  const NewChatButton({super.key, required this.onTap});
+  const NewChatButton({super.key, required this.onTap, this.compact = false});
 
   final VoidCallback onTap;
+
+  /// Only the glyph, in a 36dp circle: for a row too narrow for the words.
+  final bool compact;
+
+  /// How wide the pill with its words is, in [context]'s text size.
+  static double widthOf(BuildContext context) {
+    final label = TextPainter(
+      text: TextSpan(text: context.l10n.commonNewChat, style: Theme.of(context).textTheme.labelLarge),
+      textScaler: MediaQuery.textScalerOf(context),
+      textDirection: Directionality.of(context),
+      maxLines: 1,
+    )..layout();
+    final width = 12 + 20 + 4 + label.width + 15;
+    label.dispose();
+    return width;
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -368,20 +380,29 @@ class NewChatButton extends StatelessWidget {
           child: InkWell(
             onTap: onTap,
             child: ConstrainedBox(
-              constraints: const BoxConstraints(minHeight: 36),
-              child: Padding(
-                // The glyph carries ~3dp of its own air on the left: 12 + 3
-                // reads as the 15 on the right.
-                padding: const EdgeInsets.fromLTRB(12, 0, 15, 0),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(AppIcons.newChat, size: 20, color: scheme.onPrimary),
-                    const SizedBox(width: 4),
-                    Text(l10n.commonNewChat, style: theme.textTheme.labelLarge?.copyWith(color: scheme.onPrimary)),
-                  ],
-                ),
-              ),
+              constraints: const BoxConstraints(minHeight: 36, minWidth: 36),
+              child: compact
+                  ? Center(
+                      widthFactor: 1,
+                      heightFactor: 1,
+                      child: Icon(AppIcons.newChat, size: 20, color: scheme.onPrimary),
+                    )
+                  : Padding(
+                      // The glyph carries ~3dp of its own air on the left: 12 + 3
+                      // reads as the 15 on the right.
+                      padding: const EdgeInsets.fromLTRB(12, 0, 15, 0),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(AppIcons.newChat, size: 20, color: scheme.onPrimary),
+                          const SizedBox(width: 4),
+                          Text(
+                            l10n.commonNewChat,
+                            style: theme.textTheme.labelLarge?.copyWith(color: scheme.onPrimary),
+                          ),
+                        ],
+                      ),
+                    ),
             ),
           ),
         ),
@@ -650,27 +671,13 @@ class _SessionList extends ConsumerWidget {
   }
 
   Future<String?> _askTitle(BuildContext context, String initial) {
-    final controller = TextEditingController(text: initial);
-    return showDialog<String>(
-      context: context,
-      builder: (dialog) => AlertDialog(
-        title: Text(context.l10n.shellRenameChat),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          maxLength: 80,
-          decoration: InputDecoration(hintText: context.l10n.shellChatTitle, counterText: ''),
-          onSubmitted: (v) => Navigator.pop(dialog, v.trim()),
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(dialog), child: Text(context.l10n.commonCancel)),
-          FilledButton(
-            onPressed: () => Navigator.pop(dialog, controller.text.trim()),
-            child: Text(context.l10n.commonSave),
-          ),
-        ],
-      ),
-    ).whenComplete(controller.dispose);
+    return showTextPrompt(
+      context,
+      title: context.l10n.shellRenameChat,
+      initial: initial,
+      hint: context.l10n.shellChatTitle,
+      maxLength: 80,
+    );
   }
 }
 
@@ -949,13 +956,18 @@ class _EmptyState extends ConsumerWidget {
         actionLabel: l10n.shellStartEngine,
         onAction: () => unawaited(EngineControl.ensureStarted(ProviderScope.containerOf(context))),
       ),
-      RuntimePhase.notInstalled when status.runtimeMissing => EmptyView(
-        compact: true,
-        icon: AppIcons.thisPhone,
-        title: l10n.localEnvNotInstalled,
-        actionLabel: l10n.phoneEngineInstallRuntime,
-        onAction: () => unawaited(openLocalInstall(context)),
-      ),
+      RuntimePhase.notInstalled when status.runtimeMissing => switch (localMissingCopy(
+        l10n,
+        available: ref.watch(localRuntimeProvider.select((s) => s.available)),
+      )) {
+        final copy => EmptyView(
+          compact: true,
+          icon: AppIcons.thisPhone,
+          title: copy.title,
+          actionLabel: copy.action,
+          onAction: () => unawaited(openLocalInstall(context)),
+        ),
+      },
       _ => EmptyView(
         compact: true,
         icon: AppIcons.power,

@@ -98,6 +98,8 @@ void main() {
     });
     final server = FakeSshServer()..remote.dshInstalled = false;
     final c = ProviderContainer(
+      // The app's root scope policy (main.dart).
+      retry: appRetry,
       overrides: [
         secretStoreProvider.overrideWithValue(MemorySecretStore()),
         localConnectionProvider.overrideWith(_NoLocal.new),

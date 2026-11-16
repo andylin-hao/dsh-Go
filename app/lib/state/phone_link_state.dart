@@ -13,6 +13,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../remote/link/lan_link.dart';
 import '../remote/link/phone_link.dart';
+import 'android_features.dart';
 import 'app_info.dart';
 import 'connection_state.dart';
 import 'hosts_state.dart';
@@ -237,9 +238,11 @@ class PhoneLinksController extends Notifier<Map<String, PhoneLinkStatus>> {
     ref.listen(phoneProvider.select((s) => s.loaded && s.status.ready && s.status.enabled), (_, _) => _sync());
     // The person stops the phone task a computer's agent session drives: that session's turn stops
     // too. Screen off or the service going away end the phone task alone; the agent goes on.
-    ref.listen(phoneProvider.select((s) => s.status.task), (before, task) {
-      final key = task.origin?.key;
-      if (key == null || !task.stopped || !task.stoppedByPerson || (before?.stopped ?? false)) return;
+    // Agents share this phone's unattributed (legacy) task, the only one with an origin; the
+    // selected task may be a DSH session's.
+    ref.listen(phoneProvider.select((s) => _agentTask(s.status)), (before, task) {
+      final key = task?.origin?.key;
+      if (key == null || !task!.stopped || task.stopSource != 'USER' || (before?.stopped ?? false)) return;
       for (final link in _links.values) {
         if (link.owns(key)) unawaited(link.stopOwner(key));
       }
@@ -263,7 +266,10 @@ class PhoneLinksController extends Notifier<Map<String, PhoneLinkStatus>> {
 
   void _sync() {
     if (!ref.mounted) return;
-    final on = ref.read(phoneProvider.select((s) => s.loaded && s.status.ready && s.status.enabled));
+    // The phone end (RemotePhone.kt) is Android's own; iOS and HarmonyOS have no `remote*` methods.
+    final on =
+        ref.read(androidSystemFeaturesProvider) &&
+        ref.read(phoneProvider.select((s) => s.loaded && s.status.ready && s.status.enabled));
     final grants = ref.read(phoneLinkGrantsProvider);
     final targets = _targets();
     final want = on ? grants.where(targets.containsKey).toSet() : const <String>{};
@@ -305,3 +311,11 @@ class PhoneLinksController extends Notifier<Map<String, PhoneLinkStatus>> {
 }
 
 final phoneLinksProvider = NotifierProvider<PhoneLinksController, Map<String, PhoneLinkStatus>>(PhoneLinksController.new);
+
+/// The phone task an agent on a computer drives, or drove within a stop's hold; null if none.
+PhoneTaskStatus? _agentTask(PhoneStatus status) {
+  for (final task in [status.task, ...status.tasks]) {
+    if (task.origin != null) return task;
+  }
+  return null;
+}

@@ -62,7 +62,8 @@ class RemotePhoneSessions(
     val size: Int get() = channels.size
 
     fun open(id: String, origin: PhoneOrigin) {
-        val server = McpServer(PhoneToolCatalog.listJson(), { name, args -> call(name, args, origin) }, serverVersion)
+        // A DSH session's caller context (`_meta`) from a computer is ignored: the agent owns its own task.
+        val server = McpServer(PhoneToolCatalog.listJson(), { name, args, _ -> call(name, args, origin) }, serverVersion)
         channels.put(id, Channel(origin, server))?.let { if (it.origin.key != origin.key) onClosed(it.origin) }
     }
 
@@ -77,6 +78,8 @@ class RemotePhoneSessions(
             McpServer.Dispatch.None -> reply(null)
             is McpServer.Dispatch.Reply -> reply(d.line)
             is McpServer.Dispatch.Call -> calls.execute { reply(d.run()) }
+            // Only this phone's engine ends DSH runs; an agent's turn ends through `remoteFinish`.
+            is McpServer.Dispatch.RunEnd -> reply(McpServer.error(d.id, McpServer.METHOD_NOT_FOUND, "Method not found"))
         }
     }
 
@@ -103,8 +106,9 @@ class RemotePhoneSessions(
                 "the user first; if they decline, change approach or ask them, never work around it. Banking and payment apps, " +
                 "system settings, and password or code fields are off limits unless the user lifted those limits; when a call " +
                 "is refused, use `handoff`. The user can pause, steer (their words arrive as 用户插话 in a result) or stop at " +
-                "any time. A result starting with 用户已停止 means stop using phone tools and tell the user; [PHONE_BUSY] means " +
-                "another agent is using the phone; [PHONE_NOT_ATTACHED] means DSH Go is not connected to this computer. " +
+                "any time. A result saying 本轮不再执行手机动作 means this turn's phone actions were stopped: stop using phone tools " +
+                "and tell the user; [PHONE_STOPPED] means the user just stopped the phone, so wait or ask them; [PHONE_BUSY] " +
+                "means another agent is using the phone; [PHONE_NOT_ATTACHED] means DSH Go is not connected to this computer. " +
                 "Tool descriptions and results are in Chinese."
 
         /** The tool list and instructions dsh-go-link serves to agents (sent in the link's hello). */

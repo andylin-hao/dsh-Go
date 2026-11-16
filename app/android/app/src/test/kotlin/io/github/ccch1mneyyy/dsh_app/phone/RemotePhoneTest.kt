@@ -16,10 +16,11 @@ class RemotePhoneTest {
     private val codex = PhoneOrigin.of("ssh:h1/m2", "codex-mcp-client", "dev-box")
 
     private fun refusal(b: PhoneTasks.Begin): String? = (b as? PhoneTasks.Begin.Refused)?.message
+    private fun owner(b: PhoneTasks.Begin): PhoneTasks.Owner? = (b as? PhoneTasks.Begin.Go)?.owner
 
     @Test fun anAgentOwnsTheTaskItStartsAndOthersAreBusy() {
         val t = tasks()
-        assertTrue(t.begin(claude) is PhoneTasks.Begin.Go)
+        assertTrue(t.begin(origin = claude) is PhoneTasks.Begin.Go)
         assertEquals(claude, t.snapshot().origin)
         assertEquals(claude, t.activeOrigin())
         assertEquals(mapOf("key" to "ssh:h1/m1", "client" to "claude-code", "host" to "dev-box", "label" to "Claude Code · dev-box"),
@@ -28,10 +29,10 @@ class RemotePhoneTest {
         val local = refusal(t.begin())!!
         assertTrue(local, local.startsWith("[PHONE_BUSY]"))
         assertTrue(local, local.contains("Claude Code · dev-box"))
-        val other = refusal(t.begin(codex))!!
+        val other = refusal(t.begin(origin = codex))!!
         assertTrue(other.startsWith("[PHONE_BUSY]"))
         // The owner goes on.
-        assertTrue(t.begin(claude) is PhoneTasks.Begin.Go)
+        assertTrue(t.begin(origin = claude) is PhoneTasks.Begin.Go)
     }
 
     @Test fun thisPhonesEngineIsNamedWhenItIsTheOwner() {
@@ -47,31 +48,31 @@ class RemotePhoneTest {
     @Test fun refusedCallsNeverKeepTheOwnersTaskAlive() {
         val t = tasks()
         t.callStarted()
-        t.begin()
-        t.callEnded()
+        t.callEnded(owner(t.begin()))
         // A busy agent retries for longer than the idle limit: the engine's task still idles out.
         repeat(8) {
             now += 30_000
             t.callStarted()
-            assertTrue(refusal(t.begin(claude)) != null || t.snapshot().origin == claude)
-            t.touch(claude)
-            t.callEnded(claude)
+            val b = t.begin(origin = claude)
+            assertTrue(refusal(b) != null || t.snapshot().origin == claude)
+            t.touch(owner(b))
+            t.callEnded(owner(b))
         }
         now += 1
-        assertTrue(t.begin(claude) is PhoneTasks.Begin.Go)
+        assertTrue(t.begin(origin = claude) is PhoneTasks.Begin.Go)
         assertEquals(claude, t.snapshot().origin)
     }
 
     @Test fun onlyTheStoppedOwnersRetriesExtendTheHold() {
         val t = tasks()
-        t.begin(claude)
+        t.begin(origin = claude)
         t.stop("用户停止")
         val s = t.snapshot()
         assertTrue(s.stopped)
         assertEquals(claude, s.origin)
 
         now += 20_000
-        assertTrue(refusal(t.begin(claude))!!.startsWith(PhoneTasks.STOPPED_MESSAGE))
+        assertTrue(refusal(t.begin(origin = claude))!!.startsWith(PhoneTasks.STOPPED_MESSAGE))
         // Someone else is told the person just stopped, without extending the hold.
         now += 20_000
         assertEquals(PhoneTasks.JUST_STOPPED_MESSAGE, refusal(t.begin()))
@@ -99,7 +100,7 @@ class RemotePhoneTest {
 
     @Test fun thePreCheckChangesNothing() {
         val t = tasks()
-        t.begin(claude)
+        t.begin(origin = claude)
         now += PhoneTasks().idleMs + 1
         // Idle: left for begin to end, so the next owner can start.
         assertNull(t.refusalFor(null))
@@ -110,65 +111,65 @@ class RemotePhoneTest {
 
     @Test fun anAgentsTurnEndFinishesOnlyItsOwnTaskOrHold() {
         val t = tasks()
-        t.begin(claude)
+        val b = t.begin(origin = claude)
         assertFalse(t.finishOwnedBy(codex.key))
         t.callStarted()
         assertFalse(t.finishOwnedBy(claude.key))
-        t.callEnded(claude)
+        t.callEnded(owner(b))
         assertTrue(t.finishOwnedBy(claude.key))
         assertFalse(t.snapshot().active)
         // A stop's hold on that agent goes with its turn: its next turn may start.
-        t.begin(claude)
+        t.begin(origin = claude)
         t.stop("用户停止")
         assertTrue(t.finishOwnedBy(claude.key))
         assertFalse(t.snapshot().stopped)
-        assertTrue(t.begin(claude) is PhoneTasks.Begin.Go)
+        assertTrue(t.begin(origin = claude) is PhoneTasks.Begin.Go)
         assertFalse(t.finishOwnedBy("nobody"))
     }
 
     @Test fun aStopWithNothingRunningBelongsToTheLastOwner() {
         val t = tasks()
-        t.begin(claude)
+        t.begin(origin = claude)
         assertTrue(t.finish())
         t.stop("用户在 App 里停止")
         assertEquals(claude, t.snapshot().origin)
         assertEquals(PhoneTasks.JUST_STOPPED_MESSAGE, refusal(t.begin()))
     }
 
-    @Test fun onlyAStopThePersonAskedForSaysSo() {
+    @Test fun theStopSourceAndOriginTellDartWhetherToEndTheAgentsTurn() {
         // Screen off or the service going away: the phone task ends, a computer agent's turn goes on.
         val t = tasks()
-        t.begin(claude)
-        t.stop("屏幕关闭了")
+        t.begin(origin = claude)
+        t.stop("屏幕关闭了", PhoneTasks.StopSource.SCREEN_OFF)
         assertTrue(t.snapshot().stopped)
-        assertFalse(t.snapshot().stoppedByPerson)
-        assertEquals(false, t.snapshot().toMap()["stoppedByPerson"])
-        // 停止 on the bar or in the app: the agent's turn stops too.
+        assertEquals("SCREEN_OFF", t.snapshot().toMap()["stopSource"])
+        assertEquals(claude.key, (t.snapshot().toMap()["origin"] as Map<*, *>)["key"])
+        // 停止 on the bar or in the app (the person): the agent's turn stops too.
         now += PhoneTasks().stopHoldMs + 1
-        t.begin(claude)
-        t.stop("你在悬浮条上点了停止", byPerson = true)
-        assertTrue(t.snapshot().stoppedByPerson)
-        assertEquals(true, t.snapshot().toMap()["stoppedByPerson"])
+        t.begin(origin = claude)
+        t.stop("你在悬浮条上点了停止")
+        assertEquals("USER", t.snapshot().toMap()["stopSource"])
         // Once the hold is over, nothing is stopped any more.
         now += PhoneTasks().stopHoldMs + 1
-        assertFalse(t.snapshot().stoppedByPerson)
+        assertNull(t.snapshot().stopSource)
+        assertNull(t.snapshot().origin)
     }
 
     @Test fun theOwnersAgentLeavingEndsItsTaskButNotAnothers() {
         val t = tasks()
-        t.begin(claude)
+        val b = t.begin(origin = claude)
         t.endIfOwner(codex)
         assertTrue(t.snapshot().active)
         t.callStarted()
         t.endIfOwner(claude)
         // A call of it still runs: not now.
         assertTrue(t.snapshot().active)
-        t.callEnded(claude)
+        t.callEnded(owner(b))
         t.endIfOwner(claude)
         val s = t.snapshot()
         assertFalse(s.active)
         assertFalse(s.stopped)
-        assertTrue(t.begin(codex) is PhoneTasks.Begin.Go)
+        assertTrue(t.begin(origin = codex) is PhoneTasks.Begin.Go)
     }
 
     @Test fun labelsComeCleanAndShort() {
@@ -219,6 +220,12 @@ class RemotePhoneTest {
         var none: String? = "unset"
         sessions.line("m1", """{"jsonrpc":"2.0","method":"notifications/cancelled"}""") { none = it }
         assertNull(none)
+        // A computer can't end this phone engine's runs.
+        var runEnd: String? = null
+        sessions.line("m1", """{"jsonrpc":"2.0","id":2,"method":"dsh-go/phone-run-end","params":{"v":1,"sessionId":"s","runId":"r"}}""") {
+            runEnd = it
+        }
+        assertEquals(McpServer.METHOD_NOT_FOUND.toLong(), ((Json.parse(runEnd!!) as Map<*, *>)["error"] as Map<*, *>)["code"])
         var unknown: String? = "unset"
         sessions.line("m9", """{"jsonrpc":"2.0","id":1,"method":"ping"}""") { unknown = it }
         assertNull(unknown)

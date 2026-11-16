@@ -1,10 +1,16 @@
-// Portions derived from PiPilot (https://github.com/CikeSeven/pi_pilot), MIT, Copyright (c) 2026 CikeSeven. See THIRD_PARTY_NOTICES.md.
+// SPDX-FileCopyrightText: 2026 CikeSeven
+// SPDX-License-Identifier: MIT
+// See THIRD_PARTY_NOTICES.md.
 
+import 'dart:io' show Platform;
+
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'accent.dart';
 import 'app_icons.dart';
+import 'ink_glow.dart';
 import 'page_transitions.dart';
 import 'palette.dart';
 import 'semantic_colors.dart';
@@ -23,11 +29,14 @@ import 'typography.dart';
 /// passes zh_CN so Chinese content keeps Chinese shapes).
 ///
 /// [instantPages] 让二级页的推入 / 退出不花时间(动画开关关掉时)。
+///
+/// [fluid] 灵动档:默认水波换成按压光晕([AppInkGlow])。
 ThemeData buildLightTheme({
   AppAccent accent = AppAccent.mist,
   bool glassBlur = true,
   Locale? glyphLocale,
   bool instantPages = false,
+  bool fluid = false,
 }) => _build(
   DshPalette.lightScheme(accent),
   DshColors.forAccent(Brightness.light, accent),
@@ -35,6 +44,7 @@ ThemeData buildLightTheme({
   accent,
   glyphLocale,
   instantPages,
+  fluid,
 );
 
 /// 深色主题。
@@ -43,6 +53,7 @@ ThemeData buildDarkTheme({
   bool glassBlur = true,
   Locale? glyphLocale,
   bool instantPages = false,
+  bool fluid = false,
 }) => _build(
   DshPalette.darkScheme(accent),
   DshColors.forAccent(Brightness.dark, accent),
@@ -50,6 +61,7 @@ ThemeData buildDarkTheme({
   accent,
   glyphLocale,
   instantPages,
+  fluid,
 );
 
 /// 边到边(edge-to-edge)的系统栏样式:状态栏、导航栏全透明,图标随明暗。
@@ -71,6 +83,12 @@ SystemUiOverlayStyle dshSystemOverlay(Brightness brightness) {
   );
 }
 
+/// What Material should behave as on [os]. HarmonyOS is meant to feel like the
+/// Android app: page transitions, ink, dialogs and text limits all read this.
+/// Written as the Android value because stock Flutter has no `TargetPlatform.ohos`.
+@visibleForTesting
+TargetPlatform? themePlatformFor(String os) => os == 'ohos' ? TargetPlatform.android : null;
+
 /// 雾蓝玻璃主题。三条铁律:
 ///
 /// 1. **层次靠材质,不靠阴影。** 页面是渐变,浮在内容上的(顶栏、输入条、
@@ -86,10 +104,15 @@ ThemeData _build(
   AppAccent accent,
   Locale? glyphLocale,
   bool instantPages,
+  bool fluid,
 ) {
   // iOS 式水平推入,上一页左移变暗;系统预测返回与边缘右滑都跟手
   // (见 page_transitions.dart)。全平台同一套,二级页的观感只此一处。
-  final pages = instantPages ? const AppPageTransitionsBuilder.instant() : const AppPageTransitionsBuilder();
+  final pages = instantPages
+      ? const AppPageTransitionsBuilder.instant()
+      : fluid
+      ? const AppPageTransitionsBuilder.fluid()
+      : const AppPageTransitionsBuilder();
   final transitions = PageTransitionsTheme(builders: {for (final platform in TargetPlatform.values) platform: pages});
 
   final isDark = scheme.brightness == Brightness.dark;
@@ -101,7 +124,7 @@ ThemeData _build(
   final onKnob = knobBlends ? scheme.onPrimary : lightKnob;
   final checkOn = knobBlends ? scheme.primary : (isDark ? scheme.inversePrimary : scheme.primary);
   final textTheme = AppType.withGlyphLocale(
-    AppType.textTheme,
+    AppType.tracked(AppType.textTheme),
     glyphLocale,
   ).apply(bodyColor: scheme.onSurface, displayColor: scheme.onSurface);
   // 输入框 / Chip 的填充:与卡片玻璃同值,保证"表单是长在页面上的"。
@@ -111,6 +134,8 @@ ThemeData _build(
 
   return ThemeData(
     useMaterial3: true,
+    adaptations: const [_SwitchAdaptation()],
+    platform: themePlatformFor(Platform.operatingSystem),
     colorScheme: scheme,
     scaffoldBackgroundColor: scheme.surface,
     canvasColor: scheme.surface,
@@ -119,6 +144,10 @@ ThemeData _build(
     pageTransitionsTheme: transitions,
     visualDensity: VisualDensity.standard,
     // 水波保留但更含蓄。
+    // iOS 的控件按下只变一层底色,没有水波。
+    splashFactory: fluid
+        ? AppInkGlow.splashFactory
+        : (defaultTargetPlatform == TargetPlatform.iOS ? NoSplash.splashFactory : null),
     splashColor: scheme.primary.withValues(alpha: 0.08),
     highlightColor: scheme.primary.withValues(alpha: 0.04),
     hoverColor: scheme.onSurface.withValues(alpha: 0.04),
@@ -486,4 +515,19 @@ ThemeData _build(
       crossAxisMargin: 2,
     ),
   );
+}
+
+/// `Switch.adaptive` on iOS draws the system's switch, in the app's colours and without Material's
+/// check mark. Other platforms keep the theme as it is.
+class _SwitchAdaptation extends Adaptation<SwitchThemeData> {
+  const _SwitchAdaptation();
+
+  @override
+  SwitchThemeData adapt(ThemeData theme, SwitchThemeData defaultValue) => theme.platform == TargetPlatform.iOS
+      ? SwitchThemeData(
+          thumbColor: defaultValue.thumbColor,
+          trackColor: defaultValue.trackColor,
+          trackOutlineColor: defaultValue.trackOutlineColor,
+        )
+      : defaultValue;
 }

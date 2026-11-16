@@ -14,7 +14,7 @@
 #   -f, --flavor arm64|x64|all       default arm64
 #   --release | --debug | --profile  default --release
 #   -t, --target FILE                Dart entry point, relative to app/
-#   -n, --build-number N             use N instead of the build minute (never lower than what's installed)
+#   -n, --build-number N             use 2..2100000000 instead of the build minute (never lower than installed)
 #   --build-name X.Y.Z               version name instead of app/pubspec.yaml's
 #   --keep-daemon                    leave the Gradle daemon running afterwards
 #   --beta                           embed the beta channel token (internal builds only)
@@ -28,7 +28,7 @@
 # This script takes no machine locks; callers add their own.
 set -euo pipefail
 
-ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+ROOT=$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 APP="$ROOT/app"
 OUT="$APP/build/app/outputs/flutter-apk"
 
@@ -64,7 +64,10 @@ case "$flavor" in
 esac
 for arg in "${extra[@]}"; do
   case "$arg" in
-    --build-number* | --build-name* | --flavor* | --target-platform*)
+    # The selected mode also controls the runtime preflight below.
+    --build-number* | --build-name* | --flavor* | --target-platform* | \
+    --release | --debug | --profile | --release=* | --debug=* | --profile=* | \
+    --no-release | --no-debug | --no-profile)
       die "$arg is set by this script; use its own options" ;;
     --split-per-abi) die "--split-per-abi adds an ABI offset to versionCode; flavors already split by ABI" ;;
   esac
@@ -82,6 +85,9 @@ if [[ -z $code ]]; then
 else
   [[ $code =~ ^[0-9]+$ ]] || die "build number is a positive integer: $code"
   python3 "$ROOT/tooling/build_number.py" --check "$code" || exit 1
+  code=$((10#$code))
+  # Gradle treats 1 as pubspec's placeholder and replaces it with the build minute.
+  ((code != 1)) || die "build number 1 is reserved for the pubspec placeholder; omit --build-number for automatic numbering"
 fi
 when=$(python3 "$ROOT/tooling/build_number.py" --decode "$code" 2>/dev/null || echo "custom")
 
@@ -98,8 +104,12 @@ if ((want_beta)) && [[ ! -s $beta_file ]]; then
   die "--beta needs a token file ($beta_file)"
 fi
 if ((want_beta)) && [[ $mode == release && -n $beta_file && -s $beta_file ]]; then
-  bits=$(stat -c %a "$beta_file")
-  [[ $bits == 600 || $bits == 400 ]] || die "$beta_file is mode $bits; chmod 600 it"
+  # Same rule as beta-keys.sh: Git Bash (MSYS) makes the mode up, so it is only checked elsewhere.
+  case "$(uname -s)" in
+    MINGW*|MSYS*) ;;
+    *) bits=$(stat -c %a "$beta_file")
+       [[ $bits == 600 || $bits == 400 ]] || die "$beta_file is mode $bits; chmod 600 it" ;;
+  esac
   beta=1
 fi
 
@@ -120,18 +130,23 @@ if ((dry)); then
   exit 0
 fi
 
+# Check every selected flavor before starting any build or writing build config.
+# Debug/profile may intentionally exercise UI without a bundled runtime.
+if [[ $mode == release ]]; then
+  python3 -I "$ROOT/tooling/check_runtime_bundle.py" "${flavors[@]}"
+fi
+
 # Toolchain: use what's on PATH; the gitignored tooling/env.sh is the fallback.
 if ! command -v flutter >/dev/null 2>&1; then
   [[ -f $ROOT/tooling/env.sh ]] && source "$ROOT/tooling/env.sh"
   command -v flutter >/dev/null 2>&1 || die "flutter is not on PATH"
 fi
+# A HarmonyOS build's plugin overrides must never reach an APK.
+[[ ! -e "$ROOT/app/pubspec_overrides.yaml" ]] || die "app/pubspec_overrides.yaml is left over from a HarmonyOS build; remove it"
 
 stop_daemon() {
   ((keep_daemon)) && return 0
   (cd "$APP/android" && ./gradlew --stop -q >/dev/null 2>&1) || true
-  local pids
-  pids=$(pgrep -f '[G]radleDaemon' || true)
-  [[ -n $pids ]] && kill $pids 2>/dev/null || true
 }
 drop_beta() { [[ -f $beta_json ]] && shred -u "$beta_json" 2>/dev/null || rm -f "$beta_json"; }
 trap 'drop_beta; stop_daemon' EXIT
@@ -141,12 +156,20 @@ if ((beta)); then
     "$beta_file" >"$beta_json")
 fi
 
+# libtawcroot.so for the opt-in tawcroot launch method, from the pinned tawc commit.
+# Release builds must carry it; other builds go on without it (the option shows unavailable).
+if ! python3 -I "$ROOT/runtime/tawcroot/build.py"; then
+  [[ $mode == release ]] && die "tawcroot: libtawcroot.so did not build"
+  rm -rf "$ROOT/runtime/out-tawcroot" # never package an older build's library
+  echo "build-apk: building without libtawcroot.so; the tawcroot launch option will be unavailable" >&2
+fi
+
 # aapt2 to read back what was built (optional).
 aapt2=$(command -v aapt2 || true)
 if [[ -z $aapt2 ]]; then
   sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
   [[ -n $sdk ]] || sdk=$(sed -n 's/^sdk\.dir=//p' "$APP/android/local.properties" 2>/dev/null || true)
-  aapt2=$(ls -1d "$sdk"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -n 1 || true)
+  aapt2=$(ls -1d "$sdk"/build-tools/*/aapt2{,.exe} 2>/dev/null | sort -V | tail -n 1 || true)
 fi
 [[ -n $aapt2 ]] || echo "build-apk: aapt2 not found; the APKs' versionCode won't be read back" >&2
 
@@ -157,6 +180,10 @@ for i in "${!flavors[@]}"; do
   (cd "$APP" && eval "${commands[$i]}")
   apk="$OUT/app-$f-$mode.apk"
   [[ -f $apk ]] || die "$f: no APK at $apk"
+  # R8 renaming what ONNX Runtime's JNI looks up by name aborts the app when a call starts.
+  if [[ $mode == release ]]; then
+    python3 -I "$ROOT/tooling/check_apk_jni.py" "$apk" || die "$f: see proguard-rules.pro"
+  fi
   if [[ -n $aapt2 ]]; then
     badge=$("$aapt2" dump badging "$apk" 2>/dev/null | sed -n '/^package:/p' || true)
     [[ $badge == *"versionCode='$code'"* && $badge == *"versionName='$name'"* ]] ||

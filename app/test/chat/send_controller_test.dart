@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:dsh_app/state/attachments.dart';
+import 'package:dsh_app/state/android_features.dart';
 import 'package:dsh_app/state/chat_state.dart';
 import 'package:dsh_app/state/connection_state.dart';
 import 'package:dsh_client/dsh_client.dart';
@@ -18,6 +20,7 @@ class _FakeClient extends DshClient {
 
   final events = StreamController<DshEvent>.broadcast();
   final prompts = <({int images, List<String> receipts, String? requestId, PromptMode mode})>[];
+  final imageData = <List<Map<String, Object?>>>[];
   final uploads = <String?>[];
   final queue = <(String itemId, bool remove, bool steer)>[];
   var cancels = 0;
@@ -66,6 +69,7 @@ class _FakeClient extends DshClient {
     PromptMode mode = PromptMode.queue,
     String? timeZone,
   }) async {
+    imageData.add(images.map((image) => image.toJson()).toList());
     calls.add('prompt:${mode.wire}:$text');
     prompts.add((images: images.length, receipts: [...fileReceiptIds], requestId: requestId, mode: mode));
     if (textOnlyModel && images.isNotEmpty) {
@@ -132,9 +136,11 @@ void main() {
   Future<void> settle() => Future<void>.delayed(const Duration(milliseconds: 60));
 
   setUp(() async {
+    SharedPreferences.setMockInitialValues({});
     client = _FakeClient();
     container = ProviderContainer(
       overrides: [
+        operatingSystemProvider.overrideWithValue('ios'),
         activeConnectionProvider.overrideWithValue(
           AsyncData<HostConnection?>(HostConnection(client: client, label: '本机', isLocal: true)),
         ),
@@ -160,6 +166,32 @@ void main() {
     container.dispose();
     await client.events.close();
   });
+
+  Future<void> inTestClock(WidgetTester tester) async {
+    // Build the event subscription inside this test's fake clock, so the
+    // normal 32ms publish timer is advanced by pump, never a wall wait.
+    container.dispose();
+    await client.events.close();
+    client = _FakeClient();
+    container = ProviderContainer(
+      overrides: [
+        activeConnectionProvider.overrideWithValue(
+          AsyncData<HostConnection?>(HostConnection(client: client, label: '本机', isLocal: true)),
+        ),
+      ],
+    );
+    container.listen(chatProvider('s1'), (_, _) {});
+    client.events.add(
+      SessionSnapshotEvent.fromJson('s1', {
+        'header': {'id': 's1'},
+        'cursor': -1,
+        'records': <Object?>[],
+        'projections': {'asOfSeq': -1, 'values': <String, Object?>{}},
+      }),
+    );
+    await tester.pump();
+    expect(state().controlReady, isTrue);
+  }
 
   final image = DraftAttachment.sniff('cat.png', tinyPng);
   final file = DraftAttachment.sniff('notes.md', Uint8List.fromList('hi'.codeUnits));
@@ -296,6 +328,54 @@ void main() {
     });
   });
 
+  group('an overtaken send', () {
+    test('does not keep waiting as 插话中 after a new follow takes over', () async {
+      client.events.add(const SessionStatusEvent('s1', true));
+      await settle();
+      final gate = Completer<String>();
+      client.promptResult = gate;
+      final sending = chat().send('现在停止');
+      await settle();
+      expect(state().pending.single.mode, SendMode.steer);
+
+      // Back on screen or reconnected: a new follow makes this send the old
+      // one's business. Its answer can never be matched to the bubble again.
+      client.events.add(SessionSyncEvent(SessionFollowEpoch()));
+      await settle();
+
+      gate.completeError(const DshCarrierLostException('gone'));
+      expect(await sending, isFalse);
+      expect(state().pending, isEmpty);
+    });
+
+    test('a prompt the Host never took stops showing as on its way', () async {
+      client.events.add(const SessionStatusEvent('s1', true));
+      await settle();
+      expect(await chat().send('现在停止'), isTrue);
+      await settle();
+      expect(state().pending.single.mode, SendMode.steer);
+
+      // The Host's own baseline says it holds nothing and never echoed it.
+      client.events.add(
+        SessionSnapshotEvent.fromJson('s1', {
+          'header': {'id': 's1'},
+          'cursor': 3,
+          'records': <Object?>[],
+          'projections': {
+            'asOfSeq': 3,
+            'values': {
+              'inbox': {'next-turn': <Object?>[], 'next-step': <Object?>[]},
+            },
+          },
+        }),
+      );
+      await settle();
+      final pending = state().pending.single;
+      expect(pending.failed, isTrue);
+      expect(pending.mode, SendMode.steer);
+    });
+  });
+
   test('approval and answer failures never show an unknown reason', () async {
     client.responseError = const DshRemoteException('x', 'boom');
     await chat().respond(
@@ -377,7 +457,109 @@ void main() {
     expect(state().error, '当前模型未声明支持图片。请换模型，或把自定义模型的输入类型设为「文本和图片」再发');
   });
 
+
+  test('P179 iOS same-named replacement image is a new request', () async {
+    final before = DraftAttachment.sniff('photo.png', base64Decode('iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAFUlEQVR4nGO8IyfHwMDAwMDAxAADABSqARxxpky/AAAAAElFTkSuQmCC'));
+    final after = DraftAttachment.sniff('photo.png', base64Decode('iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAFUlEQVR4nGMUMbrDwMDAwMDAxAADABPYASZj9RzdAAAAAElFTkSuQmCC'));
+    expect(before.bytes, isNot(orderedEquals(after.bytes)));
+    expect(before.mediaType, 'image/png');
+    expect(after.mediaType, 'image/png');
+    client.promptError = const DshCarrierLostException('synthetic lost response');
+    expect(await chat().send('看看这张照片', attachments: [before]), isFalse);
+    final firstId = client.prompts.single.requestId;
+    client.promptError = null;
+    expect(await chat().send('看看这张照片', attachments: [after]), isTrue);
+    final observation = {
+      'case': 'same_name_replacement',
+      'requestIds': client.prompts.map((p) => p.requestId).toList(),
+      'images': client.imageData,
+    };
+    // A complete synthetic-only line for the separate Node admission check.
+    // ignore: avoid_print
+    print('P179_RESULT ${jsonEncode(observation)}');
+    expect(client.prompts.last.requestId, isNot(firstId),
+        reason: 'A different selected photo must not reuse the uncertain old submission.');
+  });
+
+  test('P179 iOS same selected image retains uncertain retry identity', () async {
+    final image = DraftAttachment.sniff('photo.png', base64Decode('iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAFUlEQVR4nGO8IyfHwMDAwMDAxAADABSqARxxpky/AAAAAElFTkSuQmCC'));
+    client.promptError = const DshCarrierLostException('synthetic lost response');
+    expect(await chat().send('看看这张照片', attachments: [image]), isFalse);
+    final firstId = client.prompts.single.requestId;
+    client.promptError = null;
+    expect(await chat().send('看看这张照片', attachments: [image]), isTrue);
+    expect(client.prompts.last.requestId, firstId);
+  });
+
   group('unknown outcome', () {
+    test('retry identity keeps an unchanged file selection across list copies', () async {
+      final selected = [file];
+      client.promptError = const DshCarrierLostException('gone');
+      expect(await chat().send('分析', attachments: selected), isFalse);
+      final requestId = client.prompts.single.requestId;
+
+      client.promptError = null;
+      expect(await chat().send('分析', attachments: List.of(selected)), isTrue);
+
+      expect(client.prompts.last.requestId, requestId);
+    });
+
+    test('retry identity distinguishes replacing a file with the same name', () async {
+      final original = DraftAttachment.sniff('notes.md', Uint8List.fromList('old'.codeUnits));
+      final replacement = DraftAttachment.sniff('notes.md', Uint8List.fromList('new'.codeUnits));
+      expect(replacement.id, isNot(original.id));
+      client.promptError = const DshTransportException('gone');
+      expect(await chat().send('分析', attachments: [original]), isFalse);
+      final requestId = client.prompts.single.requestId;
+
+      client.promptError = null;
+      expect(await chat().send('分析', attachments: [replacement]), isTrue);
+
+      expect(client.uploads, ['notes.md', 'notes.md']);
+      expect(client.prompts.last.requestId, isNot(requestId));
+    });
+
+    test('retry identity distinguishes a newly selected image with the same name', () async {
+      final original = DraftAttachment.sniff('cat.png', tinyPng);
+      final replacement = DraftAttachment.sniff('cat.png', Uint8List.fromList(tinyPng));
+      expect(original.isImage, isTrue);
+      expect(replacement.id, isNot(original.id));
+      client.promptError = const DshCarrierLostException('gone');
+      expect(await chat().send('看看', attachments: [original]), isFalse);
+      final requestId = client.prompts.single.requestId;
+
+      client.promptError = null;
+      expect(await chat().send('看看', attachments: [replacement]), isTrue);
+
+      expect(client.prompts.last.images, 1);
+      expect(client.prompts.last.requestId, isNot(requestId));
+    });
+
+    test('retry identity separates text lines from attachment names', () async {
+      client.promptError = const DshCarrierLostException('gone');
+      expect(await chat().send('分析\nnotes.md'), isFalse);
+      final requestId = client.prompts.single.requestId;
+
+      client.promptError = null;
+      expect(await chat().send('分析', attachments: [file]), isTrue);
+
+      expect(client.uploads, ['notes.md']);
+      expect(client.prompts.last.requestId, isNot(requestId));
+    });
+
+    test('retry identity preserves the order of same-named selections', () async {
+      final first = DraftAttachment.sniff('notes.md', Uint8List.fromList([1]));
+      final second = DraftAttachment.sniff('notes.md', Uint8List.fromList([2]));
+      client.promptError = const DshCarrierLostException('gone');
+      expect(await chat().send('按顺序分析', attachments: [first, second]), isFalse);
+      final requestId = client.prompts.single.requestId;
+
+      client.promptError = null;
+      expect(await chat().send('按顺序分析', attachments: [second, first]), isTrue);
+
+      expect(client.prompts.last.requestId, isNot(requestId));
+    });
+
     test('sending the same content again reuses the request id', () async {
       client.promptError = const DshCarrierLostException('gone');
       expect(await chat().send('  你好  ', attachments: [image]), isFalse);
@@ -437,6 +619,46 @@ void main() {
       ],
       'source': {'kind': 'user', 'rpcId': rpcId},
     };
+
+    test('a fresh snapshot keeps a claimed prompt on its way until its echo', () async {
+      var seq = 0;
+      void emit(String type, Map<String, Object?> data) => client.events.add(
+        SessionLogEvent.fromJson({'seq': ++seq, 'time': 1792700000000 + seq, 'type': type, 'data': data}),
+      );
+      void splice({int removed = 0, List<Map<String, Object?>> inserted = const []}) => emit('agent/inbox/spliced', {
+        'target': 'next-turn',
+        'start': 0,
+        'removedCount': removed,
+        'inserted': inserted,
+      });
+
+      emit('turn/start', {'turn': 1});
+      await settle();
+      await chat().send('接着做', mode: SendMode.queue);
+      final claimed = client.prompts.last.requestId!;
+      splice(inserted: [msg('claimed', '接着做', claimed)]);
+      splice(removed: 1);
+      await settle();
+
+      // Reconnected before the agent wrote it down: the Host's baseline has an
+      // empty inbox, because the claim moved the prompt into the agent.
+      client.events.add(
+        SessionSnapshotEvent.fromJson('s1', {
+          'header': {'id': 's1'},
+          'cursor': seq,
+          'records': <Object?>[],
+          'projections': {
+            'asOfSeq': seq,
+            'values': {
+              'inbox': {'next-turn': <Object?>[], 'next-step': <Object?>[]},
+            },
+          },
+        }),
+      );
+      await settle();
+      expect(state().pending.single.requestId, claimed);
+      expect(state().pending.single.failed, isFalse, reason: 'held by the agent, not lost');
+    });
 
     for (final terminal in ['live', 'resync', 'requeued']) {
       test('a claimed prompt settles without a user echo: $terminal', () async {
@@ -586,6 +808,139 @@ void main() {
         });
       }
     }
+
+    for (final delivery in ['live', 'snapshot']) {
+      for (final ending in ['running', 'error', 'completed']) {
+        testWidgets('batch echoes settle all 13 local requests: $delivery/$ending', (tester) async {
+          await inTestClock(tester);
+          var seq = 0;
+          Map<String, Object?> event(String type, Map<String, Object?> data) => {
+            'seq': ++seq,
+            'time': 1792700000000 + seq,
+            'type': type,
+            'data': data,
+          };
+          final start = event('turn/start', {'turn': 1});
+          client.events.add(SessionLogEvent.fromJson(start));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 32));
+          expect(state().running, isTrue);
+          for (var i = 0; i < 13; i++) {
+            expect(await chat().send('steer $i', mode: SendMode.steer), isTrue);
+          }
+          final ids = [for (final prompt in client.prompts) prompt.requestId!];
+          expect(await chat().send('unclaimed input', mode: SendMode.steer), isTrue);
+          final unclaimed = client.prompts.last.requestId!;
+          final messages = [for (var i = 0; i < ids.length; i++) msg('u$i', 'steer $i', ids[i])];
+          final events = [
+            for (var i = 0; i < messages.length; i++)
+              event('agent/inbox/spliced', {
+                'target': 'next-step',
+                'start': i,
+                'removedCount': 0,
+                'inserted': [messages[i]],
+              }),
+            event('agent/inbox/spliced', {
+              'target': 'next-step',
+              'start': 0,
+              'removedCount': messages.length,
+              'inserted': <Object?>[],
+            }),
+            for (final message in messages) event('user/message', message),
+            if (ending != 'running')
+              event('turn/end', {
+                'turn': 1,
+                'reason': {
+                  'kind': ending,
+                  if (ending == 'error') 'error': {'message': 'synthetic model failure', 'code': 'UNKNOWN'},
+                },
+              }),
+          ];
+          if (delivery == 'snapshot') {
+            client.events.add(
+              SessionSnapshotEvent.fromJson('s1', {
+                'cursor': seq,
+                'records': [
+                  for (final entry in [start, ...events]) {'type': 'event', 'event': entry},
+                ],
+              }, isResync: true),
+            );
+          } else {
+            for (final entry in events) {
+              client.events.add(SessionLogEvent.fromJson(entry));
+            }
+          }
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 32));
+          expect(state().items.whereType<UserChatItem>().map((item) => item.requestId), ids);
+          expect(state().pending.map((prompt) => prompt.requestId), [unclaimed]);
+          expect(state().pending.single.failed, isFalse);
+          expect(state().running, ending == 'running');
+          expect(client.prompts, hasLength(14), reason: 'Echo reconciliation must never resend a request.');
+        });
+      }
+    }
+
+    testWidgets('an idempotent retry reconciles an echo received while no pending input existed', (tester) async {
+      await inTestClock(tester);
+      client.promptError = const DshCarrierLostException('reply lost');
+      expect(await chat().send('retry accepted input'), isFalse);
+      final id = client.prompts.single.requestId!;
+      expect(state().pending, isEmpty);
+      client.promptError = null;
+      client.events.add(
+        SessionLogEvent.fromJson({
+          'seq': 1,
+          'time': 1792700000001,
+          'type': 'user/message',
+          'data': msg('accepted', 'retry accepted input', id),
+        }),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 32));
+      expect(state().items.whereType<UserChatItem>().single.requestId, id);
+      expect(await chat().send('retry accepted input'), isTrue);
+      expect(client.prompts.map((prompt) => prompt.requestId), [id, id]);
+      // The real Host's idempotent response does not append a second echo.
+      client.events.add(const SessionStatusEvent('s1', false));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 32));
+      expect(state().pending, isEmpty);
+    });
+
+    testWidgets('moving a captured prompt reconciles an echo that already removed it', (tester) async {
+      await inTestClock(tester);
+      var seq = 0;
+      void emit(String type, Map<String, Object?> data) => client.events.add(
+        SessionLogEvent.fromJson({'seq': ++seq, 'time': 1792700000000 + seq, 'type': type, 'data': data}),
+      );
+      emit('turn/start', {'turn': 1});
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 32));
+      expect(await chat().send('captured steer', mode: SendMode.steer), isTrue);
+      final id = client.prompts.single.requestId!;
+      final input = msg('captured', 'captured steer', id);
+      emit('agent/inbox/spliced', {
+        'target': 'next-step',
+        'start': 0,
+        'removedCount': 0,
+        'inserted': [input],
+      });
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 32));
+      final captured = state().pending.single;
+      expect(captured.inboxId, 'captured');
+      emit('agent/inbox/spliced', {'target': 'next-step', 'start': 0, 'removedCount': 1, 'inserted': <Object?>[]});
+      emit('user/message', input);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 32));
+      expect(state().pending, isEmpty);
+      client.gone.add('captured');
+      expect(await chat().sendNow(captured), isEmpty);
+      expect(state().pending, isEmpty);
+      expect(client.prompts, hasLength(1));
+      expect(client.cancels, 0);
+    });
 
     for (final fate in ['claimed', 'canceled', 'echoed', 'restored']) {
       test('a snapshot reconstructs an entirely missed request outcome: $fate', () async {
@@ -932,12 +1287,24 @@ void main() {
 
     setUp(() => seq = 0);
 
+    Future<void> waitForChat(bool Function(ChatState) ready) async {
+      final completed = Completer<void>();
+      final subscription = container.listen(chatProvider('s1'), (_, next) {
+        if (!completed.isCompleted && ready(next)) completed.complete();
+      }, fireImmediately: true);
+      try {
+        await completed.future;
+      } finally {
+        subscription.close();
+      }
+    }
+
     /// A running turn with [steps] (interjections) and [turns] (queued)
     /// sent from here and placed in the inbox as `i-<text>`; their request
     /// ids in that order.
     Future<List<String>> waiting(List<String> steps, [List<String> turns = const []]) async {
       client.events.add(const SessionStatusEvent('s1', true));
-      await settle();
+      await waitForChat((next) => next.running);
       final ids = <String, String>{};
       for (final text in [...steps, ...turns]) {
         await chat().send(text, mode: steps.contains(text) ? SendMode.now : SendMode.queue);
@@ -945,10 +1312,63 @@ void main() {
       }
       splice('next-step', inserted: [for (final t in steps) msg('i-$t', t, ids[t]!)]);
       splice('next-turn', inserted: [for (final t in turns) msg('i-$t', t, ids[t]!)]);
-      await settle();
+      await waitForChat(
+        (next) => ids.entries.every(
+          (entry) => next.pending.any(
+            (prompt) =>
+                prompt.requestId == entry.value &&
+                prompt.inboxId == 'i-${entry.key}' &&
+                prompt.slot == (steps.contains(entry.key) ? InboxSlot.nextStep : InboxSlot.nextTurn),
+          ),
+        ),
+      );
       client.calls.clear();
       return ids.values.toList();
     }
+
+    testWidgets('waiting waits for a delayed inbox publication before send-now', (tester) async {
+      var publishes = 0;
+      await runZoned(
+        () async {
+          await inTestClock(tester);
+          try {
+            var prepared = false;
+            final waitingReady = waiting(['插话一', '插话二'], ['排队']).then((ids) {
+              prepared = true;
+              return ids;
+            });
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 60));
+            await tester.pump(const Duration(milliseconds: 60));
+            expect(state().running, isTrue);
+            expect(state().pending.map((p) => p.inboxId), [null, null, null]);
+            final returnedBeforePublication = prepared;
+            final callsBefore = [...client.calls];
+            expect(await chat().sendNow(bubble('插话一')), isEmpty);
+            expect(client.calls, callsBefore, reason: 'An unpublished inbox item cannot be acted on.');
+
+            await tester.pump(const Duration(milliseconds: 120));
+            await waitingReady;
+            expect(returnedBeforePublication, isFalse, reason: 'waiting must observe the public inbox, not a delay.');
+            expect(bubble('插话一').inboxId, 'i-插话一');
+            expect(await chat().sendNow(bubble('插话一')), isEmpty);
+            expect(client.calls, ['remove:i-插话一', 'cancel', 'remove:i-排队', 'prompt:steer:插话一', 'prompt:queue:排队']);
+          } finally {
+            container.dispose();
+          }
+        },
+        zoneSpecification: ZoneSpecification(
+          createTimer: (self, parent, zone, duration, callback) {
+            // Running is published normally; only the following inbox batch
+            // arrives after the old fixture's fixed 60ms wait has elapsed.
+            if (duration == const Duration(milliseconds: 32) && ++publishes == 2) {
+              duration = const Duration(milliseconds: 120);
+            }
+            return parent.createTimer(zone, duration, callback);
+          },
+        ),
+      );
+    });
 
     test('立即发送: out, stop, back under the same request id', () async {
       final ids = await waiting(['用中文']);
@@ -1051,11 +1471,17 @@ void main() {
       expect(client.prompts.last.requestId, ids.single);
     });
 
-    test('plain text from elsewhere can go now; attachments cannot', () async {
+    testWidgets('plain text from elsewhere can go now; attachments cannot', (tester) async {
+      await inTestClock(tester);
+      Future<void> publish() async {
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 32));
+      }
+
       client.events.add(const SessionStatusEvent('s1', true));
-      await settle();
+      await publish();
       splice('next-turn', inserted: [msg('i1', '电脑上发的', 'other'), msg('i2', '带附件的', 'other-file', file: true)]);
-      await settle();
+      await publish();
       expect(bubble('电脑上发的').resendable, isTrue);
       expect(bubble('带附件的').resendable, isFalse);
       expect(await chat().sendNow(bubble('带附件的')), isEmpty);
@@ -1063,15 +1489,17 @@ void main() {
 
       client.promptResult = Completer<String>();
       final sending = chat().sendNow(bubble('电脑上发的'));
-      await settle();
+      await publish();
       splice('next-turn', removed: 1, canceled: true);
-      await settle();
+      await publish();
       // Ours while it is out: the bubble stays.
       expect(bubble('电脑上发的').requestId, 'other');
       client.promptResult!.complete('other');
       await sending;
       expect(client.calls, ['remove:i1', 'cancel', 'prompt:queue:电脑上发的']);
       expect(client.prompts.last.requestId, 'other');
+      // testWidgets checks pending timers before the outer tearDown runs.
+      container.dispose();
     });
 
     test('发送 with no turn running wakes it without a stop', () async {

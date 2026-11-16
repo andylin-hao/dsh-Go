@@ -2,6 +2,7 @@
 // step of the sign-in sheet against a fake bridge, polling that stops with
 // the sheet, and the signed-in page's sign-out.
 
+import 'package:dsh_app/state/android_features.dart';
 import 'package:dsh_app/l10n/l10n.dart';
 import 'package:dsh_app/state/account_state.dart' show accountBrowserProvider;
 import 'package:dsh_app/state/models_state.dart';
@@ -16,6 +17,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
 
+import '../clipboard/fake_paste.dart';
 import '../account/support.dart' show FakeBrowser;
 import '../shell/golden_harness.dart' show goldenApp, loadGoldenFonts;
 import 'support.dart';
@@ -82,9 +84,10 @@ Future<void> _pump(WidgetTester tester, Widget home, List<Override> overrides, {
 }
 
 /// Opens the sheet against [bridge]; returns the browser fake.
-Future<FakeBrowser> _openSheet(WidgetTester tester, FakeSubscriptionBackend bridge) async {
+Future<FakeBrowser> _openSheet(WidgetTester tester, FakeSubscriptionBackend bridge, {String? os}) async {
   final browser = FakeBrowser();
   await _pump(tester, const _Opener(), [
+    if (os != null) operatingSystemProvider.overrideWithValue(os),
     ...providerOverrides(FakeProviderBackend(), subscriptions: bridge),
     accountBrowserProvider.overrideWithValue(browser),
   ]);
@@ -287,6 +290,58 @@ void main() {
       expect(bridge.calls, isNot(contains('cancel:att-1')), reason: 'a finished attempt is not cancelled');
     });
 
+    group('prompt 粘贴', () {
+      const prompt = [LoginStep(phase: LoginPhase.prompt, message: 'Paste the authorization code')];
+
+      String field(WidgetTester tester) => tester.widget<TextField>(find.byType(TextField)).controller!.text;
+
+      testWidgets('Android: Flutter\'s clipboard, trimmed, only filled in', (tester) async {
+        final paste = FakePaste(tester, flutterText: '  abc#xyz ');
+        final bridge = FakeSubscriptionBackend(steps: prompt);
+        await _openSheet(tester, bridge);
+        await tester.tap(find.byTooltip('粘贴'));
+        await settle(tester);
+        expect(field(tester), 'abc#xyz');
+        expect(paste.flutterReads, 1);
+        expect(paste.reads, isEmpty);
+        expect(bridge.calls.where((call) => call.startsWith('answer')), isEmpty);
+      });
+
+      testWidgets('HarmonyOS: the system paste button, trimmed, only filled in', (tester) async {
+        final paste = FakePaste(tester, reply: FakePaste.text('  abc#xyz '), flutterText: 'wrong');
+        final bridge = FakeSubscriptionBackend(steps: prompt);
+        await _openSheet(tester, bridge, os: 'ohos');
+        await tester.tap(find.byTooltip('粘贴'));
+        await settle(tester);
+        expect(field(tester), 'abc#xyz');
+        expect(paste.flutterReads, 0);
+        expect(bridge.calls.where((call) => call.startsWith('answer')), isEmpty);
+      });
+
+      testWidgets('HarmonyOS: a failure shows on the field the sheet covers no notice of, until it changes', (
+        tester,
+      ) async {
+        FakePaste(tester, reply: {'status': 'busy'});
+        await _openSheet(tester, FakeSubscriptionBackend(steps: prompt), os: 'ohos');
+        await tester.tap(find.byTooltip('粘贴'));
+        await settle(tester);
+        const text = '粘贴窗口尚未结束或仍在关闭，请完成或取消后重试。';
+        expect(find.text(text), findsOneWidget);
+        await tester.enterText(find.byType(TextField), 'a');
+        await settle(tester);
+        expect(find.text(text), findsNothing);
+      });
+
+      testWidgets('HarmonyOS: backed out of, nothing is said', (tester) async {
+        FakePaste(tester, reply: {'status': 'cancelled'});
+        await _openSheet(tester, FakeSubscriptionBackend(steps: prompt), os: 'ohos');
+        await tester.tap(find.byTooltip('粘贴'));
+        await settle(tester);
+        expect(field(tester), isEmpty);
+        expect(tester.widget<TextField>(find.byType(TextField)).decoration!.errorText, isNull);
+      });
+    });
+
     testWidgets('failed: the reason and 再试一次 starts a new attempt', (tester) async {
       final bridge = FakeSubscriptionBackend(
         steps: const [LoginStep(phase: LoginPhase.failed, error: '授权已过期')],
@@ -324,6 +379,158 @@ void main() {
   });
 
   group('session', () {
+    testWidgets('[login-cancel] failed polling is cancelled when the real sheet closes', (tester) async {
+      final bridge = _CancellationBridge(failPoll: true);
+      try {
+        await _openSheet(tester, bridge);
+        expect(bridge.calls.where((c) => c.startsWith('begin:')).toList(), ['begin:openai-codex']);
+        expect(bridge.calls.where((c) => c.startsWith('poll:')).toList(), ['poll:att-1']);
+        await tester.pump(const Duration(seconds: 1));
+        expect(bridge.polls, 2);
+        await tester.pump(const Duration(seconds: 1));
+        expect(bridge.polls, 3);
+        expect(find.text('登录没有完成'), findsOneWidget);
+
+        // A local transport failure did not report a terminal Host step.
+        // Cancelling as soon as polling is abandoned is also valid.
+        await tester.tap(find.byTooltip('关闭'));
+        await settle(tester);
+        await Future.wait(bridge.cancellations);
+        expect(find.byType(SubscriptionLoginSheet), findsNothing);
+        expect(find.text('result: false'), findsOneWidget);
+        expect(bridge.calls.where((c) => c.startsWith('cancel:')).toList(), ['cancel:att-1']);
+        await tester.pump(const Duration(seconds: 3));
+        expect(bridge.polls, 3);
+      } finally {
+        await _closeCancellationSheet(tester, bridge);
+      }
+    });
+
+    testWidgets('[login-cancel] failed answer is cancelled before the next poll', (tester) async {
+      final bridge = _CancellationBridge(
+        steps: const [LoginStep(phase: LoginPhase.prompt, message: 'Paste the code')],
+        failAnswer: true,
+      );
+      final session = LoginSession(bridge, Subscription.claude);
+      try {
+        await session.start();
+        expect(session.step.phase, LoginPhase.prompt);
+        expect(bridge.calls, ['begin:anthropic', 'poll:att-1']);
+        await session.answer('code');
+        expect(bridge.calls, contains('answer:att-1:code'));
+        expect(session.step.phase, LoginPhase.failed);
+        expect(session.answering, isFalse);
+        expect(bridge.polls, 1);
+
+        // Do not advance the existing polling timer before this close.
+        session.close();
+        session.close();
+        await Future.wait(bridge.cancellations);
+        expect(bridge.calls.where((c) => c.startsWith('cancel:')).toList(), ['cancel:att-1']);
+        await tester.pump(const Duration(seconds: 1));
+        expect(bridge.polls, 1);
+      } finally {
+        session.dispose();
+        await Future.wait(bridge.cancellations);
+      }
+    });
+
+    for (final phase in [LoginPhase.done, LoginPhase.failed, LoginPhase.cancelled]) {
+      testWidgets('[login-cancel] Host ${phase.name} remains terminal when closing', (tester) async {
+        final bridge = _CancellationBridge(steps: [LoginStep(phase: phase)]);
+        final session = LoginSession(bridge, Subscription.claude);
+        try {
+          await session.start();
+          expect(session.step.phase, phase);
+          expect(bridge.calls, ['begin:anthropic', 'poll:att-1']);
+          session.close();
+          session.close();
+          await Future.wait(bridge.cancellations);
+          expect(bridge.calls.where((c) => c.startsWith('cancel:')), isEmpty);
+          await tester.pump(const Duration(seconds: 1));
+          expect(bridge.polls, 1);
+        } finally {
+          session.dispose();
+          await Future.wait(bridge.cancellations);
+        }
+      });
+    }
+
+    testWidgets('[login-cancel] failed begin has no known attempt to cancel', (tester) async {
+      final bridge = _CancellationBridge()..beginError = const DshTransportException('timeout');
+      final session = LoginSession(bridge, Subscription.claude);
+      try {
+        await session.start();
+        expect(session.step.phase, LoginPhase.failed);
+        expect(bridge.calls, ['begin:anthropic']);
+        session.close();
+        await Future.wait(bridge.cancellations);
+        expect(bridge.calls.where((c) => c.startsWith('cancel:')), isEmpty);
+      } finally {
+        session.dispose();
+        await Future.wait(bridge.cancellations);
+      }
+    });
+
+    testWidgets('[login-cancel] retry after Host failure cancels only the new attempt', (tester) async {
+      final bridge = _CancellationBridge(
+        steps: const [LoginStep(phase: LoginPhase.failed, error: '授权已过期')],
+      );
+      try {
+        await _openSheet(tester, bridge);
+        expect(find.text('登录没有完成'), findsOneWidget);
+        expect(bridge.calls.where((c) => c.startsWith('poll:')).toList(), ['poll:att-1']);
+        bridge.steps = const [LoginStep(phase: LoginPhase.open, url: _url)];
+        await tester.tap(find.text('再试一次'));
+        await settle(tester);
+        expect(bridge.calls.where((c) => c.startsWith('begin:')).toList(), [
+          'begin:openai-codex',
+          'begin:openai-codex',
+        ]);
+        expect(bridge.calls.where((c) => c.startsWith('poll:')).toList(), ['poll:att-1', 'poll:att-2']);
+        expect(find.text('在浏览器中完成登录'), findsOneWidget);
+        await tester.tap(find.byTooltip('关闭'));
+        await settle(tester);
+        await Future.wait(bridge.cancellations);
+        expect(find.byType(SubscriptionLoginSheet), findsNothing);
+        expect(find.text('result: false'), findsOneWidget);
+        expect(bridge.calls.where((c) => c.startsWith('cancel:')).toList(), ['cancel:att-2']);
+        final polls = bridge.polls;
+        await tester.pump(const Duration(seconds: 3));
+        expect(bridge.polls, polls);
+      } finally {
+        await _closeCancellationSheet(tester, bridge);
+      }
+    });
+
+    testWidgets('[login-cancel] retry after local failure still cancels when begin fails', (tester) async {
+      final bridge = _CancellationBridge(failPoll: true);
+      final session = LoginSession(bridge, Subscription.claude);
+      try {
+        await session.start();
+        expect(bridge.calls, ['begin:anthropic', 'poll:att-1']);
+        await tester.pump(const Duration(seconds: 1));
+        expect(bridge.polls, 2);
+        await tester.pump(const Duration(seconds: 1));
+        expect(bridge.polls, 3);
+        expect(session.step.phase, LoginPhase.failed);
+
+        bridge.beginError = const DshRemoteException('gateway/internal', 'could not reach https://auth.example.com');
+        await session.start();
+        expect(bridge.calls.where((c) => c.startsWith('begin:')).toList(), ['begin:anthropic', 'begin:anthropic']);
+        expect(session.step.phase, LoginPhase.failed);
+        session.close();
+        session.close();
+        await Future.wait(bridge.cancellations);
+        expect(bridge.calls.where((c) => c.startsWith('cancel:')).toList(), ['cancel:att-1']);
+        await tester.pump(const Duration(seconds: 1));
+        expect(bridge.polls, 3);
+      } finally {
+        session.dispose();
+        await Future.wait(bridge.cancellations);
+      }
+    });
+
     test('three failed polls in a row give up; one recovers', () async {
       final bridge = _FlakyBridge(failures: 3);
       final session = LoginSession(bridge, Subscription.claude, interval: Duration.zero);
@@ -402,4 +609,43 @@ class _FlakyBridge extends FakeSubscriptionBackend {
     if (failures-- > 0) throw const DshTransportException('timeout');
     return const LoginStep(phase: LoginPhase.done);
   }
+}
+
+/// The existing backend seam, with only ordinary transport errors added.
+class _CancellationBridge extends FakeSubscriptionBackend {
+  _CancellationBridge({super.steps, this.failPoll = false, this.failAnswer = false});
+
+  final bool failPoll;
+  final bool failAnswer;
+  final cancellations = <Future<void>>[];
+
+  @override
+  Future<LoginStep> poll(String attemptId) async {
+    if (!failPoll) return super.poll(attemptId);
+    calls.add('poll:$attemptId');
+    throw const DshTransportException('timeout');
+  }
+
+  @override
+  Future<void> answer(String attemptId, String value) async {
+    await super.answer(attemptId, value);
+    if (failAnswer) throw const DshTransportException('timeout');
+  }
+
+  @override
+  Future<void> cancel(String attemptId) {
+    final cancellation = super.cancel(attemptId);
+    cancellations.add(cancellation);
+    return cancellation;
+  }
+}
+
+Future<void> _closeCancellationSheet(WidgetTester tester, _CancellationBridge bridge) async {
+  if (find.byType(SubscriptionLoginSheet).evaluate().isNotEmpty) {
+    await tester.tap(find.byTooltip('关闭'));
+    await settle(tester);
+  }
+  await Future.wait(bridge.cancellations);
+  await tester.pumpWidget(const SizedBox.shrink());
+  await tester.pump();
 }

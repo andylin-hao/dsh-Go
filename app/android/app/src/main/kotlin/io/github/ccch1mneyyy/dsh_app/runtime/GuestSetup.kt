@@ -1,4 +1,6 @@
-// Portions derived from DS Bot (https://github.com/Fei2411/DeepSeek-Bot), Apache-2.0, Copyright 2026 Fei2411 and the DS Bot contributors. See THIRD_PARTY_NOTICES.md.
+// SPDX-FileCopyrightText: 2026 Fei2411 and the DS Bot contributors
+// SPDX-License-Identifier: Apache-2.0
+// See THIRD_PARTY_NOTICES.md.
 // Modified: the `show_view` description and prompt rule (`ds-bot/src/host/tools.js`, `prompt.js`)
 // rewritten as Chinese instructions for a ```dsh-ui fenced block in a phone chat.
 package io.github.ccch1mneyyy.dsh_app.runtime
@@ -7,11 +9,14 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.system.ErrnoException
 import android.system.Os
+import io.github.ccch1mneyyy.dsh_app.files.GuestFiles
 import io.github.ccch1mneyyy.dsh_app.phone.PhoneGuest
 import java.io.File
 import java.io.IOException
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.nio.file.Files
+import java.nio.file.LinkOption
 
 /** Small files inside the rootfs that must reflect the device before each start. */
 object GuestSetup {
@@ -42,8 +47,7 @@ object GuestSetup {
 
     /**
      * Appended while 「可视化回复」 is on (default): how to answer with a ```dsh-ui view. The
-     * component list and the rules are adapted from DS Bot's `show_view` description and prompt
-     * rule (`ds-bot/src/host/tools.js`, `prompt.js`), rewritten for a fenced block in a phone chat.
+     * component list and the rules are written for a fenced block in a phone chat.
      */
     // l10n:keep agent prompt
     private val DSH_UI_SECTION = ("""
@@ -73,23 +77,31 @@ object GuestSetup {
         |
         |## 本机诊断
         |
-        |- 用户报障（卡顿、发热、连不上、更新失败、闪退、插件不生效、手机操控失败）时，先读 `{PATH}`。App 每次都把最新的环境快照写在这里：版本、设备、引擎状态、连接方式、性能档位、最近错误和引擎日志尾部。这是给排查用的，读之前不用问用户。
-        |- 需要更多细节时，让用户在 设置 → 诊断 里导出完整诊断包（zip）；数据不足就直说，不要凭猜测下结论。
-        |- 报告已经脱敏（key、token、手机号之类不会出现）；仍然不要把里面的路径、设备信息原样贴到聊天或 issue 里。
+        |- 用户报障（卡顿、发热、连不上、更新失败、闪退、插件不生效、手机操控失败）时，读取可用诊断：用户刚主动发布时优先读同目录的 `diagnostics-manual.md`，否则先读自动快照 `{PATH}`。核对报告时间、版本和设备，再分析引擎状态、连接方式、性能与有限日志；有一份可用就不要因另一份缺失反复要求刷新，读取前不用另问。
+        |- 用户点过「让 AI 看诊断」后，同目录的 `diagnostics-manual.md` 保留最近一次手动报告（可能含本次同意采集的输入法证据）；存在时也读它并核对采集时间。后续自动快照不会覆盖它；下一次手动发布才替换，清除 App 内存证据不会撤回已发布文件。
+        |- 新版本提供 `mcp__phone__diagnostics` 时，报障后先自行刷新并按 summary/evidence/appErrors/voice/engine/failure 段读取，无需先读屏、开启手机操控或授予高权限。核对采集时间、refreshed 和错误码；不支持时读已有快照。工具不采系统输入法证据，不替用户外发报告。
+        |- 需要更多细节时，再让用户在 设置 → 诊断 里导出诊断包（zip）；它仍受日志数量和大小限制。数据不足就直说，不要凭猜测下结论。
+        |- 报告会尝试脱敏，但不能保证没有遗漏。外发前人工检查凭据、路径和设备信息，不把完整报告或秘密原样贴到聊天或 issue 里。
         |- 完整的排查流程（症状清单、issue 模板、隐私红线）在 `dsh-go-support` 技能里；用户报障时加载它再动手。
         |""".trimMargin()
 
     /** Where the engine's agent finds that snapshot, inside the guest. */
     private const val DIAGNOSTICS_FILE = "root/.dsh/dsh-app/diagnostics.md"
 
-    /** Writes [markdown] where the engine's file tools can read it; returns the host file. */
-    fun writeDiagnostics(rootfs: File, markdown: String): File {
-        val file = File(rootfs, DIAGNOSTICS_FILE)
-        val dir = file.parentFile ?: throw IOException("no diagnostics directory")
+    /** Atomically replaces one fixed report and returns its actual host file. */
+    fun writeDiagnostics(rootfs: File, markdown: String, safe: Boolean = false, manual: Boolean = false): File {
+        val path = if (safe) "${SafeMode.HOME.removePrefix("/")}/dsh-app/diagnostics.md" else DIAGNOSTICS_FILE
+        val main = File(rootfs, path)
+        val dir = main.parentFile ?: throw IOException("no diagnostics directory")
         if (!dir.isDirectory && !dir.mkdirs()) throw IOException("cannot create ${dir.path}")
-        val temp = File(dir, ".diagnostics.md.dsh-tmp")
-        temp.writeText(markdown)
-        if (!temp.renameTo(file)) throw IOException("cannot replace ${file.path}")
+        val file = if (manual) File(dir, "diagnostics-manual.md") else main
+        val temp = File(dir, ".${file.name}.dsh-tmp")
+        try {
+            temp.writeText(markdown)
+            if (!temp.renameTo(file)) throw IOException("cannot replace ${file.path}")
+        } finally {
+            temp.delete()
+        }
         return file
     }
 
@@ -103,7 +115,12 @@ object GuestSetup {
     ) {
         try {
             val file = File(rootfs, "root/.dsh/AGENTS.md")
-            if (file.exists() && !file.readText().startsWith(AGENTS_MARKER)) return
+            val source = file.takeIf { it.isFile } ?: GuestFiles.resolve(
+                rootfs, "/root/.dsh/AGENTS.md", phoneRoot = PhoneStorage.GUEST_PATH,
+            )
+            val existing = source?.readText()
+            if (Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+                existing?.startsWith(AGENTS_MARKER) != true) return
             val environment = if (directEngine) {
                 // l10n:keep agent prompt
                 AGENTS_MD.replace("Ubuntu 24.04 环境里（proot，免 Root）", "Ubuntu 24.04 运行环境里（引擎直接启动，bash/git/python/apt 工具仍经 proot）")
@@ -127,7 +144,8 @@ object GuestSetup {
                     else "\$DSH_HOME/dsh-app/diagnostics.md",
                 )
             file.parentFile?.mkdirs()
-            if (!file.exists() || file.readText() != text) file.writeText(text)
+            // Resolve tawc tokens for reading only; atomic replacement keeps backups unchanged.
+            if (existing != text) SafeMode.writeAtomic(file.canonicalFile, text)
         } catch (_: Exception) {
         }
     }

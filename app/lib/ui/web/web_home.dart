@@ -31,6 +31,7 @@ import '../../links/launcher_entries.dart';
 import '../../links/share_intake.dart';
 import '../../pets/overlay_channel.dart' show petOverlayChannelProvider;
 import '../../pets/pet_overlay_bridge.dart';
+import '../../state/android_features.dart';
 import '../../state/compose_inbox.dart';
 import '../../state/hosts_state.dart';
 import '../../state/sessions_state.dart';
@@ -210,7 +211,7 @@ class _PetHostState extends ConsumerState<_PetHost> {
 
   @override
   Widget build(BuildContext context) {
-    ref.watch(petOverlayBridgeProvider);
+    ref.listen<void>(petOverlayBridgeProvider, (_, _) {});
     return const SizedBox.shrink();
   }
 }
@@ -291,15 +292,37 @@ class _WebEntryHostState extends ConsumerState<WebEntryHost> {
       ref.read(appLinksProvider).add(link.appLink);
       return;
     }
+    // Read now on Android, where the native cache can drop what waits unread; read
+    // after the answer on HarmonyOS, whose inbox holds it. As on the native home.
+    if (ref.read(operatingSystemProvider) != 'ohos') {
+      final request = await ComposeRequest.fromShare(share, maxBytes: maxWebComposeBytes);
+      if (mounted) await _compose(request);
+      return;
+    }
+    if (!mounted || !await DiscardGuard.confirmLeave(context) || !mounted) {
+      return ComposeRequest.discardShare(share);
+    }
     final request = await ComposeRequest.fromShare(share, maxBytes: maxWebComposeBytes);
-    if (mounted) await _compose(request);
+    if (mounted) _open(request);
   }
 
   Future<void> _onEntry(LauncherEntry entry) async {
     switch (entry) {
-      case NewChatEntry():
-        // Dictation is the native composer's; the page starts a conversation.
-        if (mounted) await _compose(null);
+      case NewChatEntry(:final text):
+        // Dictation is the native composer's; Siri's supplied text still
+        // belongs in the web composer, without sending it.
+        if (mounted) {
+          final request = ref.read(operatingSystemProvider) == 'ios' && text.isNotEmpty
+              ? ComposeRequest(text: text)
+              : null;
+          await _compose(request);
+        }
+      case ScreenshotEntry(:final path):
+        await _onShare(
+          IncomingShare(
+            files: [SharedFile(path: path, name: path.split('/').last)],
+          ),
+        );
       case OpenChatEntry(:final host, :final sessionId):
         if (!mounted || !await DiscardGuard.confirmLeave(context) || !mounted) return;
         final hosts = ref.read(hostsProvider);
@@ -326,8 +349,11 @@ class _WebEntryHostState extends ConsumerState<WebEntryHost> {
   /// composer.
   Future<void> _compose(ComposeRequest? request) async {
     if (!mounted || !await DiscardGuard.confirmLeave(context) || !mounted) return;
-    ref.read(webOpenProvider.notifier).request(const DshWebTarget(newSession: true), compose: request);
+    _open(request);
   }
+
+  void _open(ComposeRequest? request) =>
+      ref.read(webOpenProvider.notifier).request(const DshWebTarget(newSession: true), compose: request);
 
   @override
   Widget build(BuildContext context) => const SizedBox.shrink();

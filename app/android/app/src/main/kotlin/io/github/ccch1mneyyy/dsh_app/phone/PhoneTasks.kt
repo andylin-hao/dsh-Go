@@ -13,15 +13,19 @@ import java.util.concurrent.CopyOnWriteArrayList
  * After a stop, calls are refused until [stopHoldMs] pass without any: the turn that was running
  * gets "已停止" on every retry, and the next turn starts a fresh task. Plain Kotlin (injected clock).
  *
- * Every task has one owner ([PhoneOrigin]; null = this phone's own engine). While it runs, calls
- * from anyone else are refused as busy and never touch its clock, approvals or pause. Only the
- * stopped owner's retries extend a stop's hold; others are refused for its length without it.
+ * Every task has one origin ([PhoneOrigin]; null = this phone's own engine, else an agent on a
+ * computer through dsh-go-link). While it runs, calls from any other origin are refused as busy and
+ * never touch its clock, approvals or pause. Only the stopped origin's retries extend a stop's hold;
+ * others are refused for its length without it.
  */
 class PhoneTasks(
     private val clock: () -> Long = System::currentTimeMillis,
     val idleMs: Long = 3 * 60_000L,
     val stopHoldMs: Long = 30_000L,
+    private val idSource: (() -> Long)? = null,
 ) {
+    enum class StopSource { USER, SCREEN_OFF, ENVIRONMENT }
+
     data class Snapshot(
         val id: Long,
         val active: Boolean,
@@ -35,22 +39,21 @@ class PhoneTasks(
         val waived: Boolean = false,
         /** Native-only lifetime; never inferred from a session id or a Flutter page. */
         internal val lifecycle: Long = 0,
+        /** This stop hold interrupted a task whose public active projection was true. */
+        val interrupted: Boolean = false,
+        val stopSource: StopSource? = null,
         /** Who drives (or, within a stop's hold, drove) the task: null for this phone's engine. */
         val origin: PhoneOrigin? = null,
-        /**
-         * Within the hold after a stop the person asked for (停止 on the bar, in the app or the
-         * notification, or while confirming), not one of screen off or the service going away. Only
-         * that stop also ends a computer agent's turn; the others end the phone task alone.
-         */
-        val stoppedByPerson: Boolean = false,
     ) {
         fun toMap(): Map<String, Any?> =
-            linkedMapOf("id" to id, "active" to active, "app" to app, "paused" to paused, "stopped" to stopped, "waived" to waived,
-                "origin" to origin?.toMap(), "stoppedByPerson" to stoppedByPerson)
+            linkedMapOf("id" to id, "active" to active, "app" to app, "paused" to paused, "stopped" to stopped,
+                "waived" to waived, "interrupted" to interrupted, "stopSource" to stopSource?.name, "origin" to origin?.toMap())
     }
 
     sealed interface Begin {
-        class Go(val taskId: Long, val newTask: Boolean) : Begin
+        class Go(internal val owner: Owner, val newTask: Boolean) : Begin {
+            val taskId: Long get() = owner.taskId
+        }
         class Refused(val message: String) : Begin
     }
 
@@ -58,22 +61,29 @@ class PhoneTasks(
     private var nextId = 1L
     private var taskId = 0L
     private var lifecycle = 0L
+    private var admissionEpoch = 0L
     private var active = false
     private var lastCallAt = 0L
     private var stoppedUntil = 0L
     private var stopReason: String? = null
-    private var stoppedByPerson = false
+    private var stopSource: StopSource? = null
+    private var interrupted = false
     private val approved = LinkedHashSet<String>()
+    // 本轮允许: app + 动作类别 granted for this turn only; endLocked clears it.
+    private val grants = LinkedHashSet<String>()
     private var waived = false
+    private var visualLifecycle = -1L
+    private val visualScopes = mutableMapOf<PhoneScreen, VisualScope>()
+    private val visualGrants = mutableMapOf<PhoneScreen, VisualScope>()
     private val notified = HashSet<String>()
     private var app: String? = null
     private var paused = false
     private val interjections = ArrayList<String>()
     private var inFlight = 0
-    private var owner: PhoneOrigin? = null
-    /** The last task's owner, kept after it ends: a stop with nothing running belongs to it. */
-    private var lastOwner: PhoneOrigin? = null
-    private var stoppedOwner: PhoneOrigin? = null
+    private var taskOrigin: PhoneOrigin? = null
+    /** The last task's origin, kept after it ends: a stop with nothing running belongs to it. */
+    private var lastOrigin: PhoneOrigin? = null
+    private var stoppedOrigin: PhoneOrigin? = null
     private val listeners = CopyOnWriteArrayList<(Snapshot) -> Unit>()
 
     fun addListener(l: (Snapshot) -> Unit) {
@@ -84,62 +94,63 @@ class PhoneTasks(
         listeners -= l
     }
 
-    /** Called at the start of every phone tool call, by [origin] (null: this phone's engine). */
-    fun begin(origin: PhoneOrigin? = null): Begin {
+    /** Called at the start of every phone tool call. */
+    internal fun admissionEpoch(): Long = synchronized(lock) { admissionEpoch }
+
+    /** [origin]: who calls (null: this phone's engine; else an agent on a computer). */
+    fun begin(expectedEpoch: Long? = null, origin: PhoneOrigin? = null): Begin {
         var started = false
         val result: Begin
         synchronized(lock) {
+            if (expectedEpoch != null && expectedEpoch != admissionEpoch) return Begin.Refused(STOPPED_MESSAGE)
             val now = clock()
-            refusalLocked(origin, now)?.let { return Begin.Refused(it) }
+            if (now < stoppedUntil) {
+                // Someone else's stop: refused for its length, without extending it.
+                if (stoppedOrigin?.key != origin?.key) return Begin.Refused(JUST_STOPPED_MESSAGE)
+                stoppedUntil = now + stopHoldMs
+                return Begin.Refused(if (stopSource == StopSource.USER) STOPPED_MESSAGE else ENV_STOPPED_MESSAGE)
+            }
+            interrupted = false
+            // This call is in flight already, so only the pause and the clock count here.
+            if (active && !paused && now - lastCallAt > idleMs) endLocked()
+            if (active && taskOrigin?.key != origin?.key) return Begin.Refused(busyMessage(taskOrigin))
             if (!active) {
                 active = true
-                taskId = nextId++
+                taskId = idSource?.invoke() ?: nextId++
                 lifecycle++
                 stopReason = null
-                stoppedByPerson = false
-                owner = origin
-                lastOwner = origin
+                taskOrigin = origin
+                lastOrigin = origin
                 started = true
             }
             lastCallAt = now
-            result = Begin.Go(taskId, started)
+            result = Begin.Go(Owner(taskId, lifecycle, true), started)
         }
         if (started) fire()
         return result
     }
 
+    /** Marks activity at the end of a call too (a long handoff must not count as idle). */
+    fun touch(owner: Owner?) = synchronized(lock) {
+        if (owner != null && currentLocked(owner)) lastCallAt = clock()
+    }
+
     /**
-     * Why [origin] can't drive the phone now because someone else owns it (busy, or another
-     * owner's stop hold), without changing anything: lets it be turned away before it queues
-     * behind the owner's calls. Null otherwise, also for the stopped owner's own retries, which
-     * [begin] refuses (and logs) as before. With only this phone's engine it is always null.
+     * Why [origin] can't drive the phone now because another origin owns it (busy, or another
+     * origin's stop hold), without changing anything: lets it be turned away before it queues
+     * behind the owner's calls. Null otherwise, also for the stopped origin's own retries, which
+     * [begin] refuses as before. With only this phone's engine it is always null.
      */
     fun refusalFor(origin: PhoneOrigin?): String? = synchronized(lock) {
+        // No agent on a computer in it: nothing to turn away, and the clock is first read in begin.
+        if (origin == null && taskOrigin == null && stoppedOrigin == null) return null
         val now = clock()
         when {
-            now < stoppedUntil -> if (stoppedOwner?.key != origin?.key) JUST_STOPPED_MESSAGE else null
+            now < stoppedUntil -> if (stoppedOrigin?.key != origin?.key) JUST_STOPPED_MESSAGE else null
             active && !paused && now - lastCallAt > idleMs -> null // idle: begin ends it
-            active && owner?.key != origin?.key -> busyMessage(owner)
+            active && taskOrigin?.key != origin?.key -> busyMessage(taskOrigin)
             else -> null
         }
-    }
-
-    private fun refusalLocked(origin: PhoneOrigin?, now: Long): String? {
-        if (now < stoppedUntil) {
-            if (stoppedOwner?.key != origin?.key) return JUST_STOPPED_MESSAGE
-            // The turn that was stopped keeps retrying: it stays refused until it goes quiet.
-            stoppedUntil = now + stopHoldMs
-            return STOPPED_MESSAGE + (stopReason?.let { "（$it）" } ?: "")
-        }
-        // This call is in flight already, so only the pause and the clock count here.
-        if (active && !paused && now - lastCallAt > idleMs) endLocked()
-        if (active && owner?.key != origin?.key) return busyMessage(owner)
-        return null
-    }
-
-    /** Marks activity at the end of a call too (a long handoff must not count as idle). Only the owner's. */
-    fun touch(origin: PhoneOrigin? = null) = synchronized(lock) {
-        if (active && owner?.key == origin?.key) lastCallAt = clock()
     }
 
     /** Ends an idle task; returns whether one ended. Run periodically so listeners hear it in time. */
@@ -152,19 +163,106 @@ class PhoneTasks(
         return true
     }
 
-    /** Stops the task for [reason]; [byPerson] when the person asked (see [Snapshot.stoppedByPerson]). */
-    fun stop(reason: String, byPerson: Boolean = false) {
-        synchronized(lock) {
-            stoppedOwner = if (active) owner else lastOwner
-            if (active) endLocked() else lifecycle++
-            stoppedUntil = clock() + stopHoldMs
-            stopReason = reason
-            stoppedByPerson = byPerson
+    /** A committed lifecycle change. Publishing its captured snapshot is deliberately separate:
+     * registry callers must release their admission lock before listeners/UI can run. */
+    internal class Change internal constructor(val snapshot: Snapshot)
+
+    internal fun stopForOwner(owner: Owner, reason: String): Change? = synchronized(lock) {
+        if (!currentLocked(owner)) return null
+        stopLocked(reason)
+    }
+
+    internal fun stopForSnapshot(expected: Snapshot, reason: String): Change? = synchronized(lock) {
+        // Snapshot.active may be false because of idle projection while internal active is true.
+        // The exact lifetime, rather than that projection, binds an explicit stop.
+        if (taskId != expected.id || lifecycle != expected.lifecycle) return null
+        stopLocked(reason)
+    }
+
+    private fun stopLocked(reason: String, now: Long = clock(), source: StopSource = StopSource.USER): Change {
+        // Record the fact before endLocked clears active. Repeated stops in
+        // this hold retain a prior interruption, but an expired hold cannot
+        // donate that fact to a later cold/idle stop.
+        interrupted = (now < stoppedUntil && interrupted) || (active && !idleLocked(now))
+        stoppedOrigin = if (active) taskOrigin else lastOrigin
+        admissionEpoch++
+        if (active) endLocked() else lifecycle++
+        stoppedUntil = now + stopHoldMs
+        stopReason = reason
+        stopSource = source
+        paused = false
+        lock.notifyAll()
+        return Change(snapshotLocked(now))
+    }
+
+    internal fun resumeForSnapshot(expected: Snapshot): Change? = synchronized(lock) {
+        if (taskId != expected.id || lifecycle != expected.lifecycle) return null
+        if (clock() < stoppedUntil) {
+            lifecycle++
+            stoppedUntil = 0L
+            stopReason = null
+        }
+        interrupted = false
+        if (paused) {
             paused = false
+            if (active) lastCallAt = clock()
+        }
+        lock.notifyAll()
+        Change(snapshot())
+    }
+
+    internal fun publish(change: Change) = fire(change.snapshot)
+
+    /** Commit a stop without listeners; callers publish only after their admission lock is released. */
+    internal fun stopDeferred(reason: String, source: StopSource = StopSource.USER): Change = synchronized(lock) { stopLocked(reason, source = source) }
+
+    /** Ambient stops fence queued calls/prompts, but only a live task starts a stop hold. */
+    internal fun stopActiveDeferred(reason: String, source: StopSource = StopSource.ENVIRONMENT): Change = synchronized(lock) {
+        val now = clock()
+        if (active && !idleLocked(now)) return stopLocked(reason, now, source)
+        // A later ambient boundary revokes screen-only recovery without extending the hold.
+        if (now < stoppedUntil && source != StopSource.SCREEN_OFF) { stopSource = source }
+        admissionEpoch++
+        if (active) endLocked() else lifecycle++
+        lock.notifyAll()
+        Change(snapshotLocked(now))
+    }
+
+    fun stop(reason: String, source: StopSource = StopSource.USER) {
+        publish(stopDeferred(reason, source))
+    }
+
+    /** [origin]'s agent went away: its task ends now (no stop hold), unless one of its calls still runs. */
+    fun endIfOwner(origin: PhoneOrigin) {
+        synchronized(lock) {
+            if (!active || taskOrigin?.key != origin.key || inFlight > 0) return
+            endLocked()
             lock.notifyAll()
         }
         fire()
     }
+
+    /**
+     * The turn of [key]'s agent ended (an agent session on a computer, over dsh-go-link): ends the
+     * task it owns, and a stop's hold on it, as a run end does for this phone's engine. False when
+     * it owns nothing now or a call is still running.
+     */
+    fun finishOwnedBy(key: String): Boolean {
+        synchronized(lock) {
+            val holder = if (active) taskOrigin else if (clock() < stoppedUntil) stoppedOrigin else null
+            if (holder?.key != key || inFlight > 0) return false
+            if (active) endLocked() else lifecycle++
+            stoppedUntil = 0L
+            stopReason = null
+            interrupted = false
+            lock.notifyAll()
+        }
+        fire()
+        return true
+    }
+
+    /** The running task's origin (null: none, or this phone's engine). */
+    fun activeOrigin(): PhoneOrigin? = synchronized(lock) { if (active && !idleLocked(clock())) taskOrigin else null }
 
     /** Ends the task without a stop hold (the engine went away). */
     fun endTask() {
@@ -176,44 +274,15 @@ class PhoneTasks(
         fire()
     }
 
-    /** [origin]'s agent went away: its task ends now (no stop hold), unless one of its calls still runs. */
-    fun endIfOwner(origin: PhoneOrigin) {
-        synchronized(lock) {
-            if (!active || owner?.key != origin.key || inFlight > 0) return
-            endLocked()
-            lock.notifyAll()
-        }
-        fire()
-    }
-
-    /**
-     * The turn of [key]'s agent ended (an agent session on a computer, over dsh-go-link): ends the
-     * task it owns, and a stop's hold on it, as [finish] does for this phone's engine. False when it
-     * owns nothing now or a call is still running.
-     */
-    fun finishOwnedBy(key: String): Boolean {
-        synchronized(lock) {
-            val holder = if (active) owner else if (clock() < stoppedUntil) stoppedOwner else null
-            if (holder?.key != key || inFlight > 0) return false
-            if (active) endLocked() else lifecycle++
-            stoppedUntil = 0L
-            stopReason = null
-            stoppedByPerson = false
-            lock.notifyAll()
-        }
-        fire()
-        return true
-    }
-
     /** A tool call came in; [callEnded] once its result goes back. */
     fun callStarted() = synchronized(lock) {
         inFlight++
     }
 
-    fun callEnded(origin: PhoneOrigin? = null) = synchronized(lock) {
+    fun callEnded(owner: Owner?) = synchronized(lock) {
+        // Check before decrementing: this call may be what keeps a long-running task non-idle.
+        if (owner != null && currentLocked(owner)) lastCallAt = clock()
         if (inFlight > 0) inFlight--
-        // The idle clock starts when the owner's last result went back, however long the call took.
-        if (active && owner?.key == origin?.key) lastCallAt = clock()
     }
 
     /** Tool calls between [callStarted] and [callEnded] right now. */
@@ -237,7 +306,7 @@ class PhoneTasks(
             if (active) endLocked() else lifecycle++
             stoppedUntil = 0L
             stopReason = null
-            stoppedByPerson = false
+            interrupted = false
             owner = Owner(taskId, lifecycle, false)
             lock.notifyAll()
         }
@@ -262,41 +331,108 @@ class PhoneTasks(
 
     fun isCurrent(owner: Owner): Boolean = synchronized(lock) { currentLocked(owner) }
 
+    /** Result bookkeeping must not adopt the task that replaced its call. Keep [action] short. */
+    fun runIfCurrent(owner: Owner, action: () -> Unit): Boolean = synchronized(lock) {
+        if (!currentLocked(owner)) return false
+        action()
+        true
+    }
+
+    /** A single system start and its optional fallback notice, bound to the original call owner.
+     * Task cancellation and each commitment share [lock]; platform work runs AFTER this lock.
+     * Committed work may finish after stop returns. Thread interruption is only sampled here.
+     * [allowed] is a memory-only last admission check: no IO or other registry locks.
+     */
+    inner class SystemDispatch internal constructor(private val owner: Owner, private val allowed: () -> Boolean) {
+        private var startCommitted = false
+        private var noticeCommitted = false
+
+        fun commitStart(): Boolean = synchronized(lock) {
+            if (startCommitted || !owner.active || !currentLocked(owner) || Thread.currentThread().isInterrupted) return false
+            if (!allowed()) return false
+            startCommitted = true
+            true
+        }
+
+        fun commitNotice(): Boolean = synchronized(lock) {
+            if (!startCommitted || noticeCommitted || !currentLocked(owner) || Thread.currentThread().isInterrupted) return false
+            noticeCommitted = true
+            true
+        }
+    }
+
+    fun systemDispatch(owner: Owner, allowed: () -> Boolean = { true }): SystemDispatch = SystemDispatch(owner, allowed)
+
     private fun currentLocked(owner: Owner): Boolean =
         owner.taskId == taskId && owner.lifecycle == lifecycle && owner.active == active &&
             clock() >= stoppedUntil && (!active || !idleLocked(clock()))
 
     /** Engine/plugin shutdown also invalidates a prompt that predates any native task. */
     fun invalidateOwners() {
-        synchronized(lock) { lifecycle++ }
+        synchronized(lock) { lifecycle++; admissionEpoch++ }
+        fire()
+    }
+
+    /** Exact host run end wakes queued work and drops the stop hold: 停止只作用于本轮. */
+    fun cancelPending() {
+        synchronized(lock) {
+            lifecycle++
+            admissionEpoch++
+            paused = false
+            stoppedUntil = 0L
+            stopReason = null
+            interrupted = false
+            lock.notifyAll()
+        }
         fire()
     }
 
     /** Applying a late waiver and checking its owner are one operation. */
-    fun confirmIfCurrent(owner: Owner, pkg: String? = null, waiveTask: Boolean = false): Boolean {
+    fun confirmIfCurrent(owner: Owner, pkg: String? = null, waiveTask: Boolean = false, grant: String? = null): Boolean {
         var changed = false
         synchronized(lock) {
             if (!owner.active || !currentLocked(owner)) return false
             if (pkg != null) approved += pkg
+            if (grant != null) grants += grant
             if (waiveTask && !waived) { waived = true; changed = true }
         }
         if (changed) fire()
         return true
     }
 
-    /** The person chose 停止 while [owner]'s step waited for them (confirmation, handoff). */
-    fun stopIfCurrent(owner: Owner, reason: String): Boolean {
-        synchronized(lock) {
-            if (!currentLocked(owner)) return false
-            stoppedOwner = if (active) this.owner else lastOwner
-            if (active) endLocked() else lifecycle++
-            stoppedUntil = clock() + stopHoldMs
-            stopReason = reason
-            stoppedByPerson = true
-            paused = false
-            lock.notifyAll()
+    /** 本轮允许 already granted for this app and kind of action. */
+    fun hasGrant(pkg: String?, kind: String): Boolean = synchronized(lock) { grantKey(pkg, kind) in grants }
+
+    /** All consumers hold the original owner; scope changes revoke rather than restore history. */
+    fun syncVisualScope(owner: Owner, screen: PhoneScreen, scope: VisualScope?): Boolean = synchronized(lock) {
+        if (!owner.active || !currentLocked(owner)) return false
+        resetVisualLocked()
+        val value = scope?.takeIf { it.screen == screen }
+        if (visualScopes[screen] != value) visualGrants.remove(screen)
+        if (value == null) visualScopes.remove(screen) else visualScopes[screen] = value
+        true
+    }
+
+    fun hasVisualGrant(owner: Owner, scope: VisualScope): Boolean = synchronized(lock) {
+        owner.active && currentLocked(owner) && visualLifecycle == lifecycle &&
+            visualScopes[scope.screen] == scope && visualGrants[scope.screen] == scope
+    }
+
+    fun confirmVisualIfCurrent(owner: Owner, scope: VisualScope): Boolean = synchronized(lock) {
+        if (!owner.active || !currentLocked(owner) || visualLifecycle != lifecycle || visualScopes[scope.screen] != scope) return false
+        visualGrants[scope.screen] = scope
+        true
+    }
+
+    private fun resetVisualLocked() {
+        if (visualLifecycle != lifecycle) {
+            visualScopes.clear(); visualGrants.clear(); visualLifecycle = lifecycle
         }
-        fire()
+    }
+
+    fun stopIfCurrent(owner: Owner, reason: String): Boolean {
+        val change = stopForOwner(owner, reason) ?: return false
+        publish(change)
         return true
     }
 
@@ -319,7 +455,7 @@ class PhoneTasks(
             lifecycle++
             stoppedUntil = 0L
             stopReason = null
-            stoppedByPerson = false
+            interrupted = false
         }
         fire()
     }
@@ -333,6 +469,22 @@ class PhoneTasks(
             lock.notifyAll()
         }
         fire()
+    }
+
+    /** Display controls retain their captured scope; listeners still run outside the lock. */
+    fun setPausedIfCurrent(owner: Owner, value: Boolean): Boolean {
+        var changed = false
+        synchronized(lock) {
+            if (!owner.active || !currentLocked(owner)) return false
+            if (paused != value) {
+                paused = value
+                if (!value) lastCallAt = clock()
+                lock.notifyAll()
+                changed = true
+            }
+        }
+        if (changed) fire()
+        return true
     }
 
     val isPaused: Boolean get() = synchronized(lock) { paused }
@@ -390,6 +542,17 @@ class PhoneTasks(
         fire()
     }
 
+    /** A completed system start must not rename a replacement task. Notify outside [lock]. */
+    fun setAppIfCurrent(owner: Owner, label: String?): Boolean {
+        var changed = false
+        synchronized(lock) {
+            if (!owner.active || !currentLocked(owner)) return false
+            if (label != null && app != label) { app = label; changed = true }
+        }
+        if (changed) fire()
+        return true
+    }
+
     fun interject(text: String) {
         val t = text.trim()
         if (t.isEmpty()) return
@@ -399,23 +562,33 @@ class PhoneTasks(
         }
     }
 
+    fun interjectIfCurrent(owner: Owner, text: String): Boolean {
+        val value = text.trim()
+        if (value.isEmpty()) return false
+        synchronized(lock) {
+            if (!owner.active || !currentLocked(owner)) return false
+            interjections += value
+            while (interjections.size > 5) interjections.removeAt(0)
+        }
+        return true
+    }
+
     fun drainInterjections(): List<String> = synchronized(lock) {
         val out = interjections.toList()
         interjections.clear()
         out
     }
 
-    fun snapshot(): Snapshot = synchronized(lock) {
-        val now = clock()
+    fun snapshot(): Snapshot = synchronized(lock) { snapshotLocked(clock()) }
+
+    private fun snapshotLocked(now: Long): Snapshot {
         val idle = idleLocked(now)
         val stopped = now < stoppedUntil
-        Snapshot(taskId, active && !idle, if (active && !idle) app else null, paused, stopped, stopReason,
-            active && !idle && waived, lifecycle, if (active && !idle) owner else if (stopped) stoppedOwner else null,
-            stopped && stoppedByPerson)
+        if (!stopped) interrupted = false
+        return Snapshot(taskId, active && !idle, if (active && !idle) app else null, paused, stopped, stopReason,
+            active && !idle && waived, lifecycle, interrupted, if (stopped) stopSource else null,
+            if (active && !idle) taskOrigin else if (stopped) stoppedOrigin else null)
     }
-
-    /** The running task's owner (null: none, or this phone's engine). */
-    fun activeOrigin(): PhoneOrigin? = synchronized(lock) { if (active && !idleLocked(clock())) owner else null }
 
     /** Idle: no call running, not paused, and nothing for [idleMs]. */
     private fun idleLocked(now: Long): Boolean = active && !paused && inFlight == 0 && now - lastCallAt > idleMs
@@ -424,16 +597,17 @@ class PhoneTasks(
         lifecycle++
         active = false
         approved.clear()
+        grants.clear()
+        visualScopes.clear(); visualGrants.clear(); visualLifecycle = lifecycle
         waived = false
         notified.clear()
         interjections.clear()
         app = null
         paused = false
-        owner = null
+        taskOrigin = null
     }
 
-    private fun fire() {
-        val s = snapshot()
+    private fun fire(s: Snapshot = snapshot()) {
         for (l in listeners) {
             try {
                 l(s)
@@ -443,15 +617,35 @@ class PhoneTasks(
     }
 
     companion object {
+        /** 本轮不再执行: the person stopped this turn. The next turn starts fresh and asks again. */
         // l10n:keep agent stop protocol
-        const val STOPPED_MESSAGE = "用户已停止本次手机操作。不要再调用手机工具，直接告诉用户已经停下"
+        const val STOPPED_MESSAGE = "你停止了本轮手机操作，本轮不再执行手机动作；下一轮会恢复，届时会重新向你确认"
+
+        /** This one action was cancelled; the rest of the turn is unaffected. */
+        // l10n:keep agent cancel protocol
+        const val CANCELLED_MESSAGE = "这一条手机动作已取消，没有执行；本轮其他手机操作不受影响"
+
+        /** 熄屏 / 无障碍断开 stopped this turn (not the person). */
+        // l10n:keep agent environment-stop protocol
+        const val ENV_STOPPED_MESSAGE = "手机操控被系统中断（熄屏或无障碍断开），本轮不再执行手机动作；恢复后下一轮会重新向你确认"
+
+        /** The host ended this turn; the next turn asks again. */
+        // l10n:keep agent run-end protocol
+        const val RUN_ENDED_MESSAGE = "本轮已结束，这条手机动作没有执行；下一轮会恢复，届时会重新向你确认"
+
+        /** No confirmation surface is reachable, so this one action did not run. */
+        // l10n:keep agent no-gate protocol
+        const val NO_CONFIRM_MESSAGE = "这一条需要你确认，但现在无法弹出确认界面，没有执行；本轮其他手机操作不受影响。请允许 DSH 发通知，或开启无障碍"
+
+        /** 本轮授权 key: the app plus the kind of action the person allowed for this turn. */
+        fun grantKey(pkg: String?, kind: String): String = (pkg ?: "") + "\u0000" + kind
 
         // l10n:keep agent tool result
         const val JUST_STOPPED_MESSAGE = "[PHONE_STOPPED] 用户刚停止了手机上的操作，这一步没有执行。过半分钟再试，或先问用户。"
 
         // l10n:keep agent tool result
-        fun busyMessage(owner: PhoneOrigin?): String =
-            "[PHONE_BUSY] 手机正被「${owner?.label ?: "这台手机上的 DSH"}」使用，这一步没有执行。等它结束后再试，或告诉用户。"
+        fun busyMessage(origin: PhoneOrigin?): String =
+            "[PHONE_BUSY] 手机正被「${origin?.label ?: "这台手机上的 DSH"}」使用，这一步没有执行。等它结束后再试，或告诉用户。"
     }
 }
 
