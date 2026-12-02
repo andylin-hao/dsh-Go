@@ -1,5 +1,7 @@
 package io.github.ccch1mneyyy.dsh_app.phone
 
+import io.github.ccch1mneyyy.dsh_app.phone.runtime.PhonePlanResult
+
 /** What a tool call returns to the model: one text block, optionally an image, and the MCP error flag. */
 class ToolOutput(
     val text: String,
@@ -10,6 +12,10 @@ class ToolOutput(
     // Associated by the native producer with this call only; never serialized into MCP.
     internal var nativeReplyCommit: PhoneReplyCommit? = null
     internal var focusObservation: FocusObservation? = null
+    /** Detailed local execution evidence; excluded from the model's MCP content. */
+    internal var nativePlanResult: PhonePlanResult? = null
+    internal var nativeInterjections: List<String> = emptyList()
+    internal var openedPackage: String? = null
 }
 
 /** Host attribution, separate from tool arguments. It is not an approval or a task lease. */
@@ -51,6 +57,7 @@ class McpServer(
         object None : Dispatch
 
         class Reply(val line: String) : Dispatch
+        class Skills(val id: Any?, val params: Map<*, *>) : Dispatch
         class RunEnd(val id: Any?, val sessionId: String, val runId: String, val completion: String) : Dispatch {
             fun ack(): String = result(id, emptyMap<String, Any?>())
         }
@@ -71,7 +78,7 @@ class McpServer(
         Dispatch.None -> null
         is Dispatch.Reply -> d.line
         is Dispatch.Call -> d.run()
-        is Dispatch.RunEnd -> null
+        is Dispatch.RunEnd, is Dispatch.Skills -> null
     }
 
     fun dispatch(line: String): Dispatch {
@@ -99,6 +106,7 @@ class McpServer(
             "initialize" -> Dispatch.Reply(result(id, initializeResult(params["protocolVersion"] as? String)))
             "ping" -> Dispatch.Reply(result(id, emptyMap<String, Any?>()))
             "tools/list" -> Dispatch.Reply(result(id, mapOf("tools" to tools)))
+            "dsh-go/phone-skills" -> Dispatch.Skills(id, params)
             "dsh-go/phone-run-end" -> {
                 val session = PhoneCaller.identifier(params["sessionId"])
                 val run = PhoneCaller.identifier(params["runId"])

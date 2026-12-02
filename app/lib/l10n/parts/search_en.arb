@@ -78,6 +78,8 @@
   "searchKwNotifySystem": "sound,banner,lock screen,system",
   "searchKwPhoneConfirm": "don't ask,confirm,always ask,no confirmation",
   "searchKwPhoneAutoCollapse": "floating bar,collapse,bubble",
+  "searchKwPhoneEdgeGlow": "edge glow,glow,light,effect,border",
+  "searchKwPhoneSystemIsland": "island,dynamic island,live updates,floating bar,capsule",
   "searchKwPhoneReturn": "return,come back",
   "searchKwPhoneComputers": "computer,agent,Claude Code,Codex,OpenCode,Antigravity,SSH,MCP,remote control",
   "searchKwPhoneBackgroundGuide": "background confirmation,return",

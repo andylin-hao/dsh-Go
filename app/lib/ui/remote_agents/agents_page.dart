@@ -311,11 +311,13 @@ class _NewAgentSessionSheetState extends ConsumerState<NewAgentSessionSheet> {
                       if (kind?.bypass case final bypass?)
                         ListPageRow(
                           icon: AppIcons.approval,
+                          iconColor: _bypass ? DshColors.of(context).warning : null,
                           title: l10n.agentsBypass,
                           subtitle: bypass == AgentBypass.mode
                               ? l10n.agentsBypassHintMode
                               : l10n.agentsBypassHintRestart,
                           subtitleMaxLines: 2,
+                          onTap: () => unawaited(_toggleBypass(!_bypass, agentName)),
                           trailing: Switch(value: _bypass, onChanged: (v) => unawaited(_toggleBypass(v, agentName))),
                         ),
                     ],

@@ -243,4 +243,11 @@ class RemotePhoneTest {
         assertTrue((c["instructions"] as String).contains("handoff"))
         assertEquals(mapOf("name" to "dsh-app-phone", "version" to "1"), c["serverInfo"])
     }
+
+    @Test fun linkServiceStandsDownWhileLocalEngineNotificationIsRunning() {
+        assertFalse(PhoneLinkService.shouldRun(linkWanted = false, localServiceRunning = false))
+        assertFalse(PhoneLinkService.shouldRun(linkWanted = false, localServiceRunning = true))
+        assertFalse(PhoneLinkService.shouldRun(linkWanted = true, localServiceRunning = true))
+        assertTrue(PhoneLinkService.shouldRun(linkWanted = true, localServiceRunning = false))
+    }
 }

@@ -1,5 +1,10 @@
 package io.github.ccch1mneyyy.dsh_app.phone
 
+import io.github.ccch1mneyyy.dsh_app.phone.runtime.RuntimeDispatch
+import io.github.ccch1mneyyy.dsh_app.phone.runtime.RuntimeDriverResult
+import io.github.ccch1mneyyy.dsh_app.phone.runtime.RuntimeFrame
+import io.github.ccch1mneyyy.dsh_app.phone.runtime.RuntimeWait
+
 // The contract between the phone-control modules.
 // Each module owns its side:
 //
@@ -74,6 +79,10 @@ data class TargetInfo(
      * When a driver leaves it null, only the label counts.
      */
     val viewId: String? = null,
+    /** Native input name from the resolved node, never its entered content. */
+    val inputLabel: String? = null,
+    /** Same-observation OCR hit point in screenshot pixels; uses the existing coordinate path. */
+    internal val coordinate: Pair<Int, Int>? = null,
 )
 
 sealed interface PhoneAction {
@@ -117,6 +126,8 @@ data class ActionResult(
     val backgroundOpenConfirmed: Boolean = false,
     /** Same-call native navigation facts; never supplied by a tool argument or serialized. */
     internal val navigationWitness: io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillNavigationWitness? = null,
+    /** Comparable local observations only. A screen change does not prove business success. */
+    internal val screenChanged: Boolean? = null,
 )
 
 /** A definite refusal before collection starts; normal empty and partial results have none. */
@@ -148,6 +159,18 @@ interface PhoneDriver {
     fun availability(): Availability
 
     fun observe(detail: Boolean, image: Boolean): ScreenSnapshot
+
+    /** Pure memory from this exact published capture. Callers still apply their usual read filter. */
+    fun runtimeFrame(screenId: String): RuntimeFrame? = null
+
+    /** Fresh private capture for a changed condition before an external launch; publishes no screen id. */
+    fun runtimeBaseline(): RuntimeFrame? = null
+
+    /** Shares the action's existing wait; defaults keep drivers without runtime support unchanged. */
+    fun <T> withRuntimeWait(wait: RuntimeWait, block: () -> T): RuntimeDriverResult<T> = RuntimeDriverResult(block())
+
+    /** A fresh condition/stability observation, or null when this driver has no runtime wait port. */
+    fun awaitRuntime(wait: RuntimeWait): RuntimeDispatch? = null
 
     /** An omitted image argument may return an image only for this observation's poor tree.
      * Old drivers and explicit two-argument callers keep their original image behavior. */
@@ -238,6 +261,8 @@ data class ConfirmRequest(
     /** Exact native task lifetime; never inferred from the visible conversation. */
     val owner: PhoneTasks.Owner? = null,
     val visualScope: VisualScope? = null,
+    /** Plan-start app approval: a task grant, with no single action to offer ALLOW_ONCE for. */
+    val appPackages: Set<String> = emptySet(),
 )
 
 /**

@@ -73,13 +73,19 @@ void main() {
 
   setUp(() => import = _Import((null, LaunchImportProblem.cancelled)));
 
-  Future<void> pump(WidgetTester tester, {CustomWallpaper? stored, Brightness brightness = Brightness.light}) async {
+  Future<void> pump(
+    WidgetTester tester, {
+    CustomWallpaper? stored,
+    Brightness brightness = Brightness.light,
+    bool animations = false,
+  }) async {
     SharedPreferences.setMockInitialValues({if (stored != null) CustomWallpaper.prefsKey: jsonOf(stored)});
     usePhoneSurface(tester);
     await tester.pumpWidget(
       goldenApp(
         home: _page(),
         brightness: brightness,
+        animations: animations,
         overrides: [
           wallpaperImportProvider.overrideWithValue(import),
           launcherIconChannelProvider.overrideWithValue(const _Launcher()),
@@ -170,7 +176,7 @@ void main() {
       await pump(tester);
       for (final (problem, text) in [
         (LaunchImportProblem.tooLarge, '图片超过 15 MB'),
-        (LaunchImportProblem.unsupported, '支持 PNG、JPEG 和 WebP'),
+        (LaunchImportProblem.unsupported, '支持 PNG、JPEG、WebP、GIF 和 MP4'),
         (LaunchImportProblem.unreadable, '无法读取这张图片'),
       ]) {
         import.next = (null, problem);
@@ -218,6 +224,72 @@ void main() {
       final stored = (await CustomWallpaper.load())!;
       expect(stored.lighten, 1);
       expect(stored.dim, 0.2, reason: 'the dark page keeps its own');
+    });
+
+    Future<void> flip(WidgetTester tester, String key) async {
+      await scrollToWallpaper(tester);
+      await tester.ensureVisible(find.byKey(ValueKey(key)));
+      await tester.pump();
+      await tester.tap(find.byKey(ValueKey(key)));
+      await settle(tester);
+    }
+
+    testWidgets('自动保证文字清晰 is stored when switched; a still has no 播放动图', (tester) async {
+      await pump(tester, stored: fixtureWallpaper(brightFixture));
+      await flip(tester, 'wallpaper-guard');
+      expect((await CustomWallpaper.load())!.guard, isFalse);
+      expect(find.byKey(const ValueKey('wallpaper-play')), findsNothing);
+    });
+
+    testWidgets('an animation: 播放动图 is stored when switched; the guard\'s note on it only while guarded', (
+      tester,
+    ) async {
+      const note = '播放动图时只调文字颜色，画面不加遮罩';
+      const gif = CustomWallpaper(path: gifFixture, width: 120, height: 200, animated: true);
+      await pump(tester, stored: gif, animations: true);
+      await scrollToWallpaper(tester);
+      expect(find.text(note), findsOneWidget);
+      await flip(tester, 'wallpaper-guard');
+      expect(find.text(note), findsNothing, reason: 'unguarded, the text colours stay as they are too');
+      await flip(tester, 'wallpaper-play');
+      final stored = (await CustomWallpaper.load())!;
+      expect((stored.play, stored.guard), (false, false));
+    });
+
+    testWidgets('a clip with sound: 播放视频, and 视频声音 stored when let go', (tester) async {
+      final dir = Directory.systemTemp.createTempSync('wallpaper-clip');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final file = File('${dir.path}/w.mp4')..writeAsBytesSync(const [0]);
+      final clip = CustomWallpaper(path: file.path, width: 720, height: 1280, poster: brightFixture, audio: true);
+      await pump(tester, stored: clip);
+      await scrollToWallpaper(tester);
+      final play = find.byKey(const ValueKey('wallpaper-play'));
+      expect(find.descendant(of: play, matching: find.text('播放视频')), findsOne);
+      final volume = find.byKey(const ValueKey('wallpaper-volume'));
+      await tester.ensureVisible(volume);
+      await tester.pump();
+      expect(
+        find.descendant(of: volume, matching: find.text('0%')),
+        findsOne,
+        reason: 'silent at first',
+      );
+      await tester.drag(find.descendant(of: volume, matching: find.byType(Slider)), const Offset(2000, 0));
+      await settle(tester);
+      expect((await CustomWallpaper.load())!.volume, 1);
+      expect(find.text('更换图片或视频'), findsOne);
+    });
+
+    testWidgets('a silent clip: 播放视频, no 视频声音', (tester) async {
+      final dir = Directory.systemTemp.createTempSync('wallpaper-clip');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final file = File('${dir.path}/w.mp4')..writeAsBytesSync(const [0]);
+      await pump(
+        tester,
+        stored: CustomWallpaper(path: file.path, width: 720, height: 1280, poster: brightFixture),
+      );
+      await scrollToWallpaper(tester);
+      expect(find.byKey(const ValueKey('wallpaper-play')), findsOne);
+      expect(find.byKey(const ValueKey('wallpaper-volume')), findsNothing);
     });
 
     testWidgets('dark: the tone slider is 压暗', (tester) async {

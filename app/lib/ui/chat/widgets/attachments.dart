@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../feel/feel.dart';
 import '../../../l10n/l10n.dart';
 import '../../../media/gallery.dart' show imageProviderBytes;
 import '../../../state/attachments.dart';
@@ -34,6 +35,9 @@ class AttachButton extends StatelessWidget {
     final l10n = context.l10n;
     final scheme = Theme.of(context).colorScheme;
     final enabled = onPressed != null;
+    // The same key shape as the send key beside it.
+    final keyShape = DshThemeStyle.of(context).keyShape;
+    final fill = scheme.onSurface.withValues(alpha: 0.06);
     return Semantics(
       button: true,
       enabled: enabled,
@@ -44,14 +48,16 @@ class AttachButton extends StatelessWidget {
           onTap: onPressed == null
               ? null
               : () {
-                  HapticFeedback.selectionClick();
+                  Feel.tick();
                   onPressed!();
                 },
           radius: 20,
           child: Container(
             width: 36,
             height: 36,
-            decoration: BoxDecoration(color: scheme.onSurface.withValues(alpha: 0.06), shape: BoxShape.circle),
+            decoration: keyShape == null
+                ? BoxDecoration(color: fill, shape: BoxShape.circle)
+                : ShapeDecoration(color: fill, shape: keyShape),
             child: Icon(
               AppIcons.add,
               size: 22,
@@ -314,7 +320,7 @@ class _SessionImage extends ConsumerWidget {
         size: box,
         aspect: aspect,
         heroTag: tag,
-        image: MemoryImage(value),
+        image: sessionThumbnail(value, ((box?.width ?? _singleMax) * MediaQuery.devicePixelRatioOf(context)).round()),
         onTap: open,
         onLongPress: () =>
             showImageActions(context, image: MemoryImage(value), load: () async => value, name: attachment.name),

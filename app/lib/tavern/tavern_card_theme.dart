@@ -10,6 +10,7 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:dsh_tavern/dsh_tavern.dart';
+import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter/painting.dart';
 import 'package:flutter/services.dart' show FontLoader;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -44,6 +45,20 @@ class TavernCardTheme {
   /// `fonts` names assets, as a string (the text's) or {body, names}.
   final String? bodyFont;
   final String? nameFont;
+
+  // Read again on each change to the library: the same look is no change.
+  @override
+  bool operator ==(Object other) =>
+      other is TavernCardTheme &&
+      other.accent == accent &&
+      other.layout == layout &&
+      mapEquals(other.names, names) &&
+      other.background == background &&
+      other.bodyFont == bodyFont &&
+      other.nameFont == nameFont;
+
+  @override
+  int get hashCode => Object.hash(accent, layout, Object.hashAllUnordered(names.entries.map((e) => (e.key, e.value))), background, bodyFont, nameFont);
 
   bool get isEmpty =>
       accent == null && layout == null && names.isEmpty && background == null && bodyFont == null && nameFont == null;
@@ -143,17 +158,22 @@ Color? tavernCssColor(Object? value) {
   }
   final fn = RegExp(r'^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*(?:,\s*([\d.]+%?)\s*)?\)$').firstMatch(s);
   if (fn == null) return null;
-  int channel(String v) => double.parse(v).round().clamp(0, 255);
+  int? channel(String v) {
+    final n = double.tryParse(v);
+    return n != null && n.isFinite ? n.clamp(0, 255).round() : null;
+  }
+
+  final red = channel(fn.group(1)!);
+  final green = channel(fn.group(2)!);
+  final blue = channel(fn.group(3)!);
+  if (red == null || green == null || blue == null) return null;
   var alpha = 1.0;
   if (fn.group(4) case final String a) {
-    alpha = a.endsWith('%') ? double.parse(a.substring(0, a.length - 1)) / 100 : double.parse(a);
+    final n = double.tryParse(a.endsWith('%') ? a.substring(0, a.length - 1) : a);
+    if (n == null || !n.isFinite) return null;
+    alpha = a.endsWith('%') ? n / 100 : n;
   }
-  return Color.fromARGB(
-    (alpha.clamp(0, 1) * 255).round(),
-    channel(fn.group(1)!),
-    channel(fn.group(2)!),
-    channel(fn.group(3)!),
-  );
+  return Color.fromARGB((alpha.clamp(0, 1) * 255).round(), red, green, blue);
 }
 
 /// The card's look for a chat with [characterId]; null when there is none,

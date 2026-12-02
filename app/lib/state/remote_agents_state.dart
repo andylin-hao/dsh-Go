@@ -7,13 +7,16 @@
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:dsh_link/dsh_link.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../remote/link/phone_link.dart';
 import '../remote/secret_store.dart';
+import 'attachments.dart';
 import 'connection_state.dart';
 import 'hosts_state.dart';
 import 'phone_link_state.dart';
@@ -179,6 +182,12 @@ class RemoteAgentsController extends Notifier<Map<String, AgentComputer>> {
   /// Computer [id]'s daemon takes environments, bypass and earlier sessions (`agents.acp.v2`).
   bool hasV2(String id) => session(id)?.host.has('agents.acp.v2') ?? false;
 
+  /// Computer [id]'s daemon accepts file attachments uploaded alongside prompts (`agents.files.v1`).
+  bool hasFiles(String id) => session(id)?.host.has('agents.files.v1') ?? false;
+
+  /// Computer [id]'s daemon supports switching session model & ACP config options (`agents.config.v1`).
+  bool hasConfig(String id) => session(id)?.host.has('agents.config.v1') ?? false;
+
   /// What every request that may start [agent] on computer [id] carries: its environment.
   Future<Map<String, Object?>> _start(String id, String agent) async =>
       hasV2(id) ? {'env': await ref.read(agentEnvStoreProvider).read(id, agent)} : const {};
@@ -296,6 +305,19 @@ class RemoteAgentsController extends Notifier<Map<String, AgentComputer>> {
     return _took(id, r);
   }
 
+  /// Renames [sessionId] on computer [id].
+  Future<bool> rename(String id, String sessionId, String title) async {
+    final s = session(id);
+    if (s == null) return false;
+    try {
+      final r = await s.call('sessions.rename', {'id': sessionId, 'title': title});
+      if (r is Map && r['session'] != null) _onNotice(id, LinkNotice('sessions', r['session']));
+      return true;
+    } on LinkCallError {
+      return false;
+    }
+  }
+
   /// Folders on computer [id] (`fs.list`): its path, its parent, and the folders in it.
   Future<({String path, String? parent, List<String> dirs})> folders(String id, String? path) async {
     final s = session(id);
@@ -319,24 +341,65 @@ final remoteAgentsProvider = NotifierProvider<RemoteAgentsController, Map<String
   RemoteAgentsController.new,
 );
 
+/// SSH hosts confirmed during this app run to lack `dsh`, keyed by host id to its `connectionKey`.
+/// Prevents re-running SSH `dsh` discovery every time the user switches back to an agents-only host
+/// in the side bar. Cleared on explicit retry or when the host's connection/launch config changes.
+class DshMissingHostsController extends Notifier<Map<String, String>> {
+  @override
+  Map<String, String> build() => const {};
+
+  void mark(String hostId, String connectionKey) {
+    if (state[hostId] == connectionKey) return;
+    state = {...state, hostId: connectionKey};
+  }
+
+  void clear(String hostId) {
+    if (!state.containsKey(hostId)) return;
+    state = {...state}..remove(hostId);
+  }
+}
+
+final dshMissingHostsProvider = NotifierProvider<DshMissingHostsController, Map<String, String>>(
+  DshMissingHostsController.new,
+);
+
 /// An SSH host without DSH whose agents this phone reaches through dsh-go-link: its DSH
 /// connection failed only because `dsh` is missing, and the attached computer of the same id runs
 /// agents. The host then reads as connected for its agents, and the side bar lists their sessions
 /// instead of the failure. Null otherwise.
 final agentsOnlyHostProvider = Provider.autoDispose.family<AgentComputer?, HostRef>((ref, host) {
   if (host.kind != HostKind.ssh) return null;
+  final computer = ref.watch(remoteAgentsProvider.select((m) => m[host.id]));
+  if (computer == null) return null;
+  final key = ref.watch(hostsProvider.select((s) => s.sshById(host.id)?.connectionKey));
+  final remembered = ref.watch(dshMissingHostsProvider.select((m) => m[host.id]));
+  if (key != null && remembered == key) return computer;
   final status = ref.watch(hostLinkStatusProvider(host)).value;
   if (status?.phase != HostLinkPhase.failed || status?.error?.kind != HostLinkErrorKind.dshNotFound) return null;
-  return ref.watch(remoteAgentsProvider.select((m) => m[host.id]));
+  return computer;
 });
 
 /// What an agent chat page shows.
 class AgentChatState {
-  const AgentChatState({this.info, this.items = const [], this.loading = true, this.attached = false, this.error});
+  const AgentChatState({
+    this.info,
+    this.items = const [],
+    this.sentImages = const {},
+    this.loading = true,
+    this.refreshingConfig = false,
+    this.attached = false,
+    this.error,
+  });
 
   final AgentSessionInfo? info;
   final List<AgentItem> items;
+
+  /// Locally cached images sent from this phone, keyed by the `user` event's `seq`.
+  final Map<int, List<DraftAttachment>> sentImages;
   final bool loading;
+
+  /// True while waking a stopped session to fetch its ACP model/config options.
+  final bool refreshingConfig;
 
   /// The computer is attached now (sending works).
   final bool attached;
@@ -355,13 +418,19 @@ class AgentChatController extends Notifier<AgentChatState> {
 
   final AgentChatKey key;
   final _transcript = AgentTranscript();
+  final _sentImages = <int, List<DraftAttachment>>{};
+  List<DraftAttachment>? _pendingImages;
   LinkSession? _session;
   StreamSubscription<LinkNotice>? _notices;
   StreamSubscription<LinkSession?>? _sessions;
+  Timer? _flush;
+  bool _dirty = false;
 
   @override
   AgentChatState build() {
     ref.onDispose(() {
+      _flush?.cancel();
+      _flush = null;
       unawaited(_notices?.cancel());
       unawaited(_sessions?.cancel());
       final s = _session;
@@ -375,12 +444,99 @@ class AgentChatController extends Notifier<AgentChatState> {
     return const AgentChatState();
   }
 
-  void _publish({AgentSessionInfo? info, bool? loading, String? error, bool clearError = false}) {
+  static String _safePart(String raw) => raw.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+
+  Future<Directory?> _imageDir(int seq) async {
+    try {
+      final root = await getTemporaryDirectory();
+      return Directory('${root.path}/agent_sent_images/${_safePart(key.computer)}_${_safePart(key.session)}/$seq');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _bindSentImages(int seq, List<DraftAttachment> drafts) {
+    if (drafts.isEmpty || _sentImages.containsKey(seq)) return;
+    _sentImages[seq] = List.unmodifiable(drafts);
+    unawaited(_saveCachedImages(seq, drafts));
+  }
+
+  Future<void> _saveCachedImages(int seq, List<DraftAttachment> drafts) async {
+    try {
+      final dir = await _imageDir(seq);
+      if (dir == null) return;
+      await dir.create(recursive: true);
+      for (var i = 0; i < drafts.length; i++) {
+        final d = drafts[i];
+        final ext = switch (d.mediaType) {
+          'image/jpeg' => 'jpg',
+          'image/gif' => 'gif',
+          'image/webp' => 'webp',
+          _ => 'png',
+        };
+        await File('${dir.path}/$i.$ext').writeAsBytes(d.bytes, flush: false);
+      }
+    } catch (_) {
+      // Best-effort local preview cache.
+    }
+  }
+
+  Future<void> _hydrateCachedImages() async {
+    final needed = [
+      for (final item in _transcript.items)
+        if (item is AgentUserItem && item.images > 0 && !_sentImages.containsKey(item.seq)) item.seq,
+    ];
+    if (needed.isEmpty) return;
+    var loadedAny = false;
+    for (final seq in needed) {
+      try {
+        final dir = await _imageDir(seq);
+        if (dir == null || !await dir.exists()) continue;
+        final files = await dir.list().where((e) => e is File).cast<File>().toList();
+        files.sort((a, b) => a.path.compareTo(b.path));
+        final list = <DraftAttachment>[];
+        for (final f in files) {
+          final bytes = await f.readAsBytes();
+          if (bytes.isEmpty) continue;
+          final name = f.uri.pathSegments.isEmpty ? 'image.png' : f.uri.pathSegments.last;
+          final draft = DraftAttachment.sniff(name, bytes);
+          if (draft.isImage) list.add(draft);
+        }
+        if (list.isNotEmpty) {
+          _sentImages[seq] = List.unmodifiable(list);
+          loadedAny = true;
+        }
+      } catch (_) {}
+    }
+    if (loadedAny && ref.mounted) _publish();
+  }
+
+  /// Coalesces rapid streaming/replay events to roughly one rebuild per two frames.
+  void _schedulePublish() {
+    _dirty = true;
+    _flush ??= Timer(const Duration(milliseconds: 32), () {
+      _flush = null;
+      if (_dirty) _publish();
+    });
+  }
+
+  void _publish({
+    AgentSessionInfo? info,
+    bool? loading,
+    bool? refreshingConfig,
+    String? error,
+    bool clearError = false,
+  }) {
+    _dirty = false;
+    _flush?.cancel();
+    _flush = null;
     if (!ref.mounted) return;
     state = AgentChatState(
       info: info ?? state.info,
       items: List.unmodifiable(_transcript.items),
+      sentImages: Map.unmodifiable(_sentImages),
       loading: loading ?? state.loading,
+      refreshingConfig: refreshingConfig ?? state.refreshingConfig,
       attached: _session != null && !_session!.isClosed,
       error: clearError ? null : (error ?? state.error),
     );
@@ -397,8 +553,21 @@ class AgentChatController extends Notifier<AgentChatState> {
       final data = n.data;
       if (data is! Map || data['id'] != key.session) return;
       if (n.name == 'session' && data['event'] is Map) {
-        _transcript.apply((data['event'] as Map).cast<Object?, Object?>());
-        _publish();
+        final ev = (data['event'] as Map).cast<Object?, Object?>();
+        if (ev['kind'] == 'user' && ev['seq'] is num && (ev['images'] is num && (ev['images'] as num) > 0)) {
+          final pending = _pendingImages;
+          if (pending != null) {
+            _pendingImages = null;
+            _bindSentImages((ev['seq'] as num).toInt(), pending);
+          }
+        }
+        _transcript.apply(ev);
+        final kind = ev['kind'];
+        if (kind == 'update') {
+          _schedulePublish();
+        } else {
+          _publish();
+        }
       } else if (n.name == 'sessions') {
         _publish(info: AgentSessionInfo.fromJson(data));
       }
@@ -411,7 +580,12 @@ class AgentChatController extends Notifier<AgentChatState> {
       for (final e in _list(r, 'events')) {
         if (e is Map) _transcript.apply(e.cast<Object?, Object?>());
       }
-      _publish(info: AgentSessionInfo.fromJson(m['session']), loading: false);
+      final info = AgentSessionInfo.fromJson(m['session']);
+      _publish(info: info, loading: false);
+      unawaited(_hydrateCachedImages());
+      if (info != null && info.needsConfigRefresh && session.host.has('agents.config.v1')) {
+        unawaited(refreshConfig());
+      }
     } on LinkCallError catch (e) {
       _publish(loading: false, error: e.code);
     }
@@ -419,11 +593,15 @@ class AgentChatController extends Notifier<AgentChatState> {
 
   /// [method] for this session; [starts]: it may start the agent, so it carries the agent's
   /// environment.
-  Future<bool> _call(String method, Map<String, Object?> params, {bool starts = false}) async {
+  Future<({bool ok, Object? result})> _callResult(
+    String method,
+    Map<String, Object?> params, {
+    bool starts = false,
+  }) async {
     final s = _session;
     if (s == null || s.isClosed) {
       _publish(error: 'closed');
-      return false;
+      return (ok: false, result: null);
     }
     try {
       final agent = state.info?.agent;
@@ -432,14 +610,47 @@ class AgentChatController extends Notifier<AgentChatState> {
           : const <String, Object?>{};
       final r = await s.call(method, {'id': key.session, ...params, ...env});
       _publish(info: r is Map ? AgentSessionInfo.fromJson(r['session']) : null, clearError: true);
-      return true;
+      return (ok: true, result: r);
     } on LinkCallError catch (e) {
       _publish(error: e.code);
-      return false;
+      return (ok: false, result: null);
     }
   }
 
-  Future<bool> send(String text) => _call('sessions.prompt', {'text': text}, starts: true);
+  Future<bool> _call(String method, Map<String, Object?> params, {bool starts = false}) async =>
+      (await _callResult(method, params, starts: starts)).ok;
+
+  Future<bool> send(
+    String text, {
+    List<DraftAttachment> imageDrafts = const [],
+    List<Map<String, Object?>> files = const [],
+  }) async {
+    final images = [
+      for (final d in imageDrafts)
+        if (d.isImage) {'data': base64Encode(d.bytes), 'mimeType': d.mediaType},
+    ];
+    if (imageDrafts.isNotEmpty) _pendingImages = imageDrafts;
+    final res = await _callResult('sessions.prompt', {
+      'text': text,
+      if (images.isNotEmpty) 'images': images,
+      if (files.isNotEmpty) 'files': files,
+    }, starts: true);
+    if (!res.ok) {
+      if (identical(_pendingImages, imageDrafts)) _pendingImages = null;
+      return false;
+    }
+    if (imageDrafts.isNotEmpty) {
+      final seq = res.result is Map && (res.result as Map)['seq'] is num
+          ? ((res.result as Map)['seq'] as num).toInt()
+          : null;
+      if (seq != null) {
+        if (identical(_pendingImages, imageDrafts)) _pendingImages = null;
+        _bindSentImages(seq, imageDrafts);
+        _publish();
+      }
+    }
+    return true;
+  }
 
   Future<bool> cancel() => _call('sessions.cancel', const {});
 
@@ -447,6 +658,38 @@ class AgentChatController extends Notifier<AgentChatState> {
       _call('sessions.permission', {'requestId': requestId, 'optionId': optionId});
 
   Future<bool> setMode(String modeId) => _call('sessions.mode', {'modeId': modeId}, starts: true);
+
+  Future<bool> setModel(String modelId) => _call('sessions.setModel', {'modelId': modelId}, starts: true);
+
+  Future<bool> setConfig(String configId, Object value) =>
+      _call('sessions.setConfig', {'configId': configId, 'value': value}, starts: true);
+
+  /// Wakes a stopped session (when needed) so its ACP `configOptions` and `models` are loaded.
+  Future<bool> refreshConfig() async {
+    final s = _session;
+    if (s == null || s.isClosed || !s.host.has('agents.config.v1')) return false;
+    if (state.refreshingConfig) return false;
+    _publish(refreshingConfig: true);
+    try {
+      final agent = state.info?.agent;
+      final env = agent != null && s.host.has('agents.acp.v2')
+          ? {'env': await ref.read(agentEnvStoreProvider).read(key.computer, agent)}
+          : const <String, Object?>{};
+      final r = await s.call('sessions.refreshConfig', {'id': key.session, ...env});
+      if (!ref.mounted) return false;
+      _publish(
+        info: r is Map ? AgentSessionInfo.fromJson(r['session']) : null,
+        refreshingConfig: false,
+      );
+      return true;
+    } on LinkCallError {
+      // Older 0.3.3 daemon or unavailable agent: fail quietly; sheet still shows what we have.
+      if (ref.mounted) _publish(refreshingConfig: false);
+      return false;
+    }
+  }
+
+  Future<bool> rename(String title) => _call('sessions.rename', {'title': title});
 
   /// Bypass on or off (`agents.acp.v2`): at once for an agent with a bypass mode; one that needs
   /// arguments stops between turns and starts with or without them on the next message.

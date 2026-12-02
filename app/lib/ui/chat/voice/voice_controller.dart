@@ -14,6 +14,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../../feel/feel.dart';
 import '../../../voice/live_words.dart';
 import '../../../l10n/l10n.dart';
 import '../../../speech/voice_cloud.dart';
@@ -157,6 +158,7 @@ class VoiceInputController extends ChangeNotifier with WidgetsBindingObserver {
   DshClient? _probedClient;
   MuxGeneration? _probedGeneration;
   Future<void>? _refreshing;
+  Future<void>? _cancelling;
   int _catalogProbe = 0;
   bool _disposed = false;
   bool _foreground = true;
@@ -175,6 +177,8 @@ class VoiceInputController extends ChangeNotifier with WidgetsBindingObserver {
   Timer? _finalTimeout;
 
   TextEditingValue? _base;
+  // The last text owned by this dictation; external edits keep their draft.
+  String? _draftText;
   int _anchorStart = 0;
   int _anchorEnd = 0;
   String _heard = '';
@@ -270,6 +274,7 @@ class VoiceInputController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> start() async {
+    if (_cancelling case final pending?) await pending;
     if (active || _disposed || !_foreground) return;
     final operation = ++_operation;
     _fallbackTried = false;
@@ -336,6 +341,7 @@ class VoiceInputController extends ChangeNotifier with WidgetsBindingObserver {
       if (cloud != null) {
         final value = input.value;
         _base = value;
+        _draftText = value.text;
         _anchorStart = value.selection.isValid ? value.selection.start : value.text.length;
         _anchorEnd = value.selection.isValid ? value.selection.end : value.text.length;
         _heard = '';
@@ -375,6 +381,7 @@ class VoiceInputController extends ChangeNotifier with WidgetsBindingObserver {
     }
     final value = input.value;
     _base = value;
+    _draftText = value.text;
     _anchorStart = value.selection.isValid ? value.selection.start : value.text.length;
     _anchorEnd = value.selection.isValid ? value.selection.end : value.text.length;
     _heard = '';
@@ -409,7 +416,7 @@ class VoiceInputController extends ChangeNotifier with WidgetsBindingObserver {
       return;
     }
     if (!_current(operation) || _engine != VoiceEngine.system || _switching || _phase != VoicePhase.starting) return;
-    HapticFeedback.lightImpact();
+    Feel.moment(Haptic.micOn, Cue.micOn);
     _setPhase(VoicePhase.listening);
   }
 
@@ -449,7 +456,7 @@ class VoiceInputController extends ChangeNotifier with WidgetsBindingObserver {
       return;
     }
     unawaited(_startLive(operation));
-    HapticFeedback.lightImpact();
+    Feel.moment(Haptic.micOn, Cue.micOn);
     _setPhase(VoicePhase.listening);
     if (fallback) _say(VoiceMessage(appL10n.voiceFallbackStarted));
   }
@@ -469,7 +476,7 @@ class VoiceInputController extends ChangeNotifier with WidgetsBindingObserver {
     }
     if (!_current(operation) || _phase != VoicePhase.starting) return;
     unawaited(_startLive(operation));
-    HapticFeedback.lightImpact();
+    Feel.moment(Haptic.micOn, Cue.micOn);
     _setPhase(VoicePhase.listening);
     if (_runMode == VoiceMode.auto) unawaited(_cloudNoticeOnce());
   }
@@ -477,8 +484,7 @@ class VoiceInputController extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> _startLive(int operation) async {
     final live = await _liveWords?.call((words) {
       if (_current(operation) && _phase == VoicePhase.listening && words.isNotEmpty) {
-        _apply(words, provisional: true);
-        _liveShown = true;
+        if (_apply(words, provisional: true)) _liveShown = true;
       }
     });
     if (live == null) return;
@@ -538,8 +544,7 @@ class VoiceInputController extends ChangeNotifier with WidgetsBindingObserver {
         _say(VoiceMessage(appL10n.chatVoiceNotHeard));
         return;
       }
-      _apply(text, provisional: false);
-      onRecognized?.call();
+      if (_apply(text, provisional: false)) onRecognized?.call();
       _finish();
     } catch (error) {
       if (!_current(operation)) return;
@@ -581,7 +586,7 @@ class VoiceInputController extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> stop() async {
     if (_phase != VoicePhase.listening) return;
     final operation = _operation;
-    HapticFeedback.lightImpact();
+    Feel.moment(Haptic.micOff, Cue.micOff);
     _setPhase(VoicePhase.transcribing);
     _stopLive();
     if (_engine == VoiceEngine.system) {
@@ -640,8 +645,7 @@ class VoiceInputController extends ChangeNotifier with WidgetsBindingObserver {
         _say(VoiceMessage(appL10n.chatVoiceNotHeard));
         return;
       }
-      _apply(transcript.text, provisional: false);
-      onRecognized?.call();
+      if (_apply(transcript.text, provisional: false)) onRecognized?.call();
       _finish();
     } catch (_) {
       if (!_current(operation)) return;
@@ -652,19 +656,28 @@ class VoiceInputController extends ChangeNotifier with WidgetsBindingObserver {
 
   void _restoreDraft() {
     final base = _base;
-    if (base == null) return;
+    if (base == null || input.text != _draftText) return;
     final mentions = input;
     if (mentions is MentionTextController) mentions.provisional = TextRange.empty;
+    _draftText = base.text;
     input.value = base;
   }
 
-  Future<void> cancel() async {
-    if (!active) return;
+  bool get cancelling => _cancelling != null;
+
+  Future<void> cancel() {
+    if (_cancelling case final pending?) return pending;
+    if (!active) return Future<void>.value();
+    if (_phase == VoicePhase.listening) Feel.moment(Haptic.micOff, Cue.micOff);
     _restoreDraft();
+    final done = Future<void>.sync(bridge.cancel)
+        .catchError((Object _) {
+          // The bridge may already have detached.
+        })
+        .whenComplete(() => _cancelling = null);
+    _cancelling = done;
     _finish();
-    try {
-      await bridge.cancel();
-    } catch (_) {}
+    return done;
   }
 
   void _error(int operation, int code) {
@@ -682,8 +695,7 @@ class VoiceInputController extends ChangeNotifier with WidgetsBindingObserver {
     if (heard.trim().isEmpty) {
       _restoreDraft();
     } else {
-      _apply(heard, provisional: false);
-      onRecognized?.call();
+      if (_apply(heard, provisional: false)) onRecognized?.call();
     }
     _finish();
     if (!VoiceError.noSpeech.contains(code) || heard.trim().isEmpty) _say(VoiceMessage(voiceErrorText(code)));
@@ -718,16 +730,15 @@ class VoiceInputController extends ChangeNotifier with WidgetsBindingObserver {
       _finish();
       _say(VoiceMessage(appL10n.chatVoiceNotHeard));
     } else {
-      _apply(text, provisional: false);
-      onRecognized?.call();
+      if (_apply(text, provisional: false)) onRecognized?.call();
       _finish();
     }
   }
 
   /// Puts [heard] at the anchor of the starting draft.
-  void _apply(String heard, {required bool provisional}) {
+  bool _apply(String heard, {required bool provisional}) {
     final base = _base;
-    if (base == null) return;
+    if (base == null || input.text != _draftText) return false;
     if (!provisional) _liveShown = false;
     final text = base.text;
     final spoken = heard.trim();
@@ -741,8 +752,10 @@ class VoiceInputController extends ChangeNotifier with WidgetsBindingObserver {
     if (mentions is MentionTextController) {
       mentions.provisional = TextRange.empty;
     }
+    final nextText = '$before$inserted$after';
+    _draftText = nextText;
     input.value = TextEditingValue(
-      text: '$before$inserted$after',
+      text: nextText,
       selection: TextSelection.collapsed(offset: caret - trail.length),
     );
     if (mentions is MentionTextController && provisional && spoken.isNotEmpty) {
@@ -751,6 +764,7 @@ class VoiceInputController extends ChangeNotifier with WidgetsBindingObserver {
         end: _anchorStart + lead.length + spoken.length,
       );
     }
+    return true;
   }
 
   /// Latin words on both sides of the seam get a space; CJK does not.
@@ -784,6 +798,7 @@ class VoiceInputController extends ChangeNotifier with WidgetsBindingObserver {
       mentions.provisional = TextRange.empty;
     }
     _base = null;
+    _draftText = null;
     _engine = null;
     level.value = 0;
     _setPhase(VoicePhase.idle);

@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../clipboard/binary_text.dart';
 import 'attachments.dart';
 
 /// What is in the composer of one conversation and not sent yet.
@@ -34,7 +35,9 @@ class DraftStore extends Notifier<DraftState> {
 
   Timer? _write;
   final _forgotten = <String>{};
-  late Future<void> _restored;
+  Future<void>? _restored;
+  // Null once preferences were read; until then, keep even cleared edits.
+  Set<String>? _editedBeforeRestore = {};
 
   @override
   DraftState build() {
@@ -45,13 +48,20 @@ class DraftStore extends Notifier<DraftState> {
 
   Future<void> _restore() async {
     final restored = <String, ChatDraft>{};
+    var readable = false;
     try {
       final prefs = await SharedPreferences.getInstance();
+      readable = true;
       final raw = prefs.getString(preferenceKey);
       if (raw != null) {
         for (final MapEntry(:key, :value) in (jsonDecode(raw) as Map).entries) {
+          // A picture pasted as its bytes (#1684) is no one's draft, and put
+          // back in the composer it costs the launch: keep what was typed.
+          var text = value['t'] as String;
+          if (looksLikeBytes(text)) text = typedBeforeBytes(text);
+          if (text.isEmpty) continue;
           restored[key as String] = ChatDraft(
-            text: value['t'] as String,
+            text: text,
             updatedAt: DateTime.fromMillisecondsSinceEpoch(value['at'] as int),
           );
         }
@@ -60,6 +70,12 @@ class DraftStore extends Notifier<DraftState> {
       // No preferences backend (tests) or an unreadable value: start empty.
     }
     if (!ref.mounted) return;
+    if (readable) {
+      _editedBeforeRestore?.forEach(restored.remove);
+      _editedBeforeRestore = null;
+    } else {
+      _restored = null;
+    }
     // Anything typed before the load finished wins.
     state = DraftState(
       drafts: _latest({...restored, ...state.drafts}..removeWhere((key, _) => _forgotten.contains(key))),
@@ -79,6 +95,7 @@ class DraftStore extends Notifier<DraftState> {
     if ((current?.text ?? '') == text && listEquals(current?.attachments ?? const [], attachments)) {
       return;
     }
+    _editedBeforeRestore?.add(key);
     final next = {...state.drafts};
     if (text.isEmpty && attachments.isEmpty) {
       next.remove(key);
@@ -107,7 +124,13 @@ class DraftStore extends Notifier<DraftState> {
     _write = null;
     // Writing before the saved drafts are in would drop them.
     await _restored;
-    if (!ref.mounted) return;
+    if (_restored == null) {
+      if (!ref.mounted) return;
+      state = DraftState(drafts: state.drafts, loaded: false);
+      _restored = _restore();
+    }
+    await _restored;
+    if (!ref.mounted || _editedBeforeRestore != null) return;
     final json = jsonEncode({
       for (final MapEntry(:key, :value) in state.drafts.entries)
         if (value.text.isNotEmpty) key: {'t': value.text, 'at': value.updatedAt.millisecondsSinceEpoch},

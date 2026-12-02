@@ -127,6 +127,23 @@ DeepSeekSpeechFailure _bridgeFailure(int status, List<int> body, {required bool 
   return _failureOf(status, account: account);
 }
 
+// Failure diagnostics are bounded separately from the successful PCM stream.
+Future<Uint8List> _speechErrorBody(Stream<List<int>> body) async {
+  const limit = 4096;
+  final bytes = BytesBuilder(copy: false);
+  final reader = StreamIterator<List<int>>(body);
+  try {
+    while (bytes.length < limit && await reader.moveNext().timeout(const Duration(seconds: 20))) {
+      final chunk = reader.current;
+      final room = limit - bytes.length;
+      bytes.add(chunk.length <= room ? chunk : chunk.sublist(0, room));
+    }
+    return bytes.takeBytes();
+  } finally {
+    await reader.cancel();
+  }
+}
+
 /// The message in an error body (`{"error":{"message"}}` or plain text), short.
 String _detail(List<int> body) {
   final text = utf8.decode(body.take(400).toList(), allowMalformed: true).trim();
@@ -191,7 +208,7 @@ class DirectDeepSeekSpeech implements DeepSeekSpeech {
       throw DeepSeekSpeechError(DeepSeekSpeechFailure.network, error.toString().split('\n').first);
     }
     if (response.statusCode != 200) {
-      final body = await response.stream.toBytes().catchError((Object _) => Uint8List(0));
+      final body = await _speechErrorBody(response.stream).catchError((Object _) => Uint8List(0));
       throw DeepSeekSpeechError(_failureOf(response.statusCode, account: false), _detail(body));
     }
     try {
@@ -268,7 +285,8 @@ class BridgeDeepSeekSpeech implements DeepSeekSpeech {
         _detail(response.body),
       );
     }
-    if (response.body.isNotEmpty) yield Uint8List.fromList(response.body);
+    // The body is this request's own buffer: no copy.
+    if (response.body.isNotEmpty) yield response.body;
   }
 
   @override
@@ -337,11 +355,21 @@ Future<DeepSeekSpeechRoute?> _bridgeRoute(DshClient client) async {
           _ => null,
         };
       }
-    } on Object {
+      if (route == null) {
+        // Safe metadata only (HTTP status, never secrets or response bodies).
+        // ignore: avoid_print
+        print('[dsh-speech] bridge probe returned null (status=${response.statusCode})');
+      }
+    } on Object catch (error) {
       // An engine without the speech routes (older bridge), or not reachable now.
+      // ignore: avoid_print
+      print('[dsh-speech] bridge probe error=${error.runtimeType}');
     }
+  } else {
+    // ignore: avoid_print
+    print('[dsh-speech] bridge probe skipped carrier=${carrier.runtimeType}');
   }
-  _probe = _BridgeProbe(client, route, DateTime.now());
+  if (route != null) _probe = _BridgeProbe(client, route, DateTime.now());
   return route;
 }
 
@@ -423,8 +451,21 @@ final deepSeekSpeechHttpProvider = Provider<http.Client Function()>((ref) => htt
 
 final deepSeekSpeechProvider = Provider<DeepSeekSpeechResolver>((ref) {
   return () async {
-    final client = ref.read(activeConnectionProvider).value?.client;
-    final bridge = client == null ? null : await _bridgeRoute(client);
+    final activeClient = ref.read(activeConnectionProvider).value?.client;
+    var client = activeClient;
+    var bridge = client == null ? null : await _bridgeRoute(client);
+    // When talking on a remote host (SSH or DSH Remote) without a speech bridge,
+    // reuse the phone's own local DSH engine bridge if it is connected.
+    if (bridge == null && ref.exists(localConnectionProvider)) {
+      final localClient = ref.read(localConnectionProvider).value?.client;
+      if (localClient != null && !identical(localClient, activeClient)) {
+        final localBridge = await _bridgeRoute(localClient);
+        if (localBridge != null) {
+          client = localClient;
+          bridge = localBridge;
+        }
+      }
+    }
     final carrier = client?.carrier;
     final key = ref.read(settingsProvider).apiKey.trim();
     DeepSeekSpeech direct() => DirectDeepSeekSpeech(key, client: ref.read(deepSeekSpeechHttpProvider));
@@ -454,14 +495,15 @@ final deepSeekSpeechGapProvider = Provider<DeepSeekSpeechFailure Function()>(
 
 /// Adds a WAV header to DeepSeek's PCM, for players and tools that want a file.
 Uint8List deepSeekWav(Uint8List pcm, {int rate = deepSeekTtsRate}) {
-  final header = ByteData(44);
+  final length = pcm.length & ~1;
+  final wav = Uint8List(44 + length);
+  final header = ByteData.sublistView(wav, 0, 44);
   void ascii(int at, String s) {
     for (var i = 0; i < s.length; i++) {
       header.setUint8(at + i, s.codeUnitAt(i));
     }
   }
 
-  final length = pcm.length & ~1;
   ascii(0, 'RIFF');
   header.setUint32(4, 36 + length, Endian.little);
   ascii(8, 'WAVE');
@@ -475,5 +517,5 @@ Uint8List deepSeekWav(Uint8List pcm, {int rate = deepSeekTtsRate}) {
   header.setUint16(34, 16, Endian.little);
   ascii(36, 'data');
   header.setUint32(40, length, Endian.little);
-  return Uint8List.fromList([...header.buffer.asUint8List(), ...pcm.sublist(0, length)]);
+  return wav..setRange(44, 44 + length, pcm);
 }

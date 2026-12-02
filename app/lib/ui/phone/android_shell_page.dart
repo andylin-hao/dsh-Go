@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../phone/android_shell_channel.dart';
 import '../../state/phone_state.dart';
@@ -24,6 +25,7 @@ String androidShellErrorText(L10n l10n, String code) => switch (code) {
   'adbNotPaired' => l10n.androidShellErrorAdbNotPaired,
   'connectFailed' => l10n.androidShellErrorConnectFailed,
   'identityChanged' => l10n.androidShellErrorIdentityChanged,
+  'helperStartFailed' => l10n.androidShellErrorHelperStartFailed,
   'busy' => l10n.androidShellErrorBusy,
   'invalidArguments' => l10n.androidShellErrorInvalidArguments,
   'cancelled' => l10n.androidShellErrorCancelled,
@@ -214,7 +216,9 @@ class _AndroidShellPageState extends ConsumerState<AndroidShellPage> {
               trailing: Switch(
                 key: const ValueKey('android-shell-enable'),
                 value: _status.enabled,
-                onChanged: canEnable || (canSetup && _status.enabled) ? (value) => unawaited(_toggle(value)) : null,
+                onChanged: feelToggle(
+                  canEnable || (canSetup && _status.enabled) ? (value) => unawaited(_toggle(value)) : null,
+                ),
               ),
             ),
             ListPageRow(

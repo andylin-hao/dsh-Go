@@ -72,5 +72,20 @@
   "agentsRecentFolders": "Recent folders",
   "agentsRecentRemove": "Remove {name} from recent folders",
   "agentsOnlyMain": "{host} has no DSH; you can use its agents",
-  "agentsOnlyNewSession": "New agent session"
+  "agentsOnlyNewSession": "New agent session",
+  "agentsFileTooLarge": "Attachment is too large (8 MB per file, 10 MB total)",
+  "agentsImagesAttached": "{count} image(s) attached",
+  "agentsScrollToBottom": "Scroll to bottom",
+  "agentsConfigTitle": "Model & session options",
+  "agentsModel": "Model",
+  "agentsConfigEmpty": "This agent does not expose switchable models or options",
+  "agentsToolPermission": "Tool permission",
+  "agentsToolPermissionRequestReview": "Request review",
+  "agentsToolPermissionRequestReviewDesc": "Ask before edits, commands, and network calls",
+  "agentsToolPermissionSandbox": "Proceed in sandbox",
+  "agentsToolPermissionSandboxDesc": "Auto-run in sandbox; ask before leaving it",
+  "agentsToolPermissionAlwaysProceed": "Always proceed",
+  "agentsToolPermissionAlwaysProceedDesc": "Auto-approve tool requests (deny rules still apply)",
+  "agentsToolPermissionStrict": "Strict",
+  "agentsToolPermissionStrictDesc": "Always ask before any non-read operation"
 }

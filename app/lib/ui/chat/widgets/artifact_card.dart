@@ -8,9 +8,9 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../feel/feel.dart';
 import '../../../l10n/l10n.dart';
 import '../../../state/android_features.dart';
 import '../../../state/artifact_files.dart';
@@ -70,7 +70,7 @@ class _ArtifactCardState extends State<ArtifactCard> {
         : l10n.chatGeneratedFiles(files.length);
 
     ArtifactTile tile(Artifact file) =>
-        ArtifactTile(key: ValueKey(file.path), sessionId: widget.sessionId, artifact: file);
+        ArtifactTile(key: ValueKey(file.path), sessionId: widget.sessionId, artifact: file.withImageSnapshot());
 
     return ChatCard(
       icon: widget.group.delivered ? AppIcons.artifacts : AppIcons.generating,
@@ -204,7 +204,7 @@ class _ArtifactTileState extends ConsumerState<ArtifactTile> {
   void _tap() {
     final files = ref.read(artifactFilesProvider);
     if (artifactPreviewable(_artifact, officeToPdf: files.canConvertOffice)) {
-      Navigator.of(context).push(ArtifactPreviewPage.route(sessionId: widget.sessionId, artifact: _artifact));
+      unawaited(openPreview(context, ArtifactPreviewPage(sessionId: widget.sessionId, artifact: _artifact)));
     } else {
       _open();
     }
@@ -352,7 +352,9 @@ class ArtifactThumb extends ConsumerWidget {
     final theme = Theme.of(context);
     final dark = theme.brightness == Brightness.dark;
     final image = artifact.kind == ArtifactKind.image
-        ? ref.watch(artifactThumbnailProvider((sessionId, artifact.path))).value
+        ? artifact.snapshotImage
+              ? ref.watch(turnArtifactThumbnailProvider((sessionId, artifact.path, artifact.turn))).value
+              : ref.watch(artifactThumbnailProvider((sessionId, artifact.path))).value
         : null;
     final border = BorderSide(color: theme.colorScheme.outlineVariant.withValues(alpha: 0.6), width: 0.5);
     if (image != null) {
@@ -524,8 +526,9 @@ Future<ArtifactAction?> showArtifactMenu(
   final l10n = context.l10n;
   final harmony = ProviderScope.containerOf(context, listen: false).read(operatingSystemProvider) == 'ohos';
   // HarmonyOS has no /sdcard: a path that reads like one isn't in this phone's Downloads.
-  final inDownloads = !harmony && artifact.inPhoneDownloads;
-  HapticFeedback.selectionClick();
+  // A turn snapshot can differ from the current file at its original path.
+  final inDownloads = !harmony && !artifact.snapshotImage && artifact.inPhoneDownloads;
+  Feel.tick();
   return showAppSheet<ArtifactAction>(
     context,
     isScrollControlled: true,

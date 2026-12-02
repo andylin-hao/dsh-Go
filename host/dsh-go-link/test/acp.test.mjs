@@ -411,3 +411,113 @@ test('a session kept in sync is never reloaded when opened', async (t) => {
   assert.equal(events.filter((e) => e.kind === 'reset').length, 0)
   assert.equal((await phone.call('sessions.history', { agent: 'fake', cwd: dir })).sessions[0].changed, false)
 })
+
+test('prompts with file attachments save them in the session folder and pass their paths', async (t) => {
+  const { phone, dir } = await setup(t)
+  assert.ok(phone.hello.caps.includes('agents.files.v1'))
+  const { session } = await phone.call('sessions.new', { agent: 'fake', cwd: dir })
+  await phone.event((f) => f.name === 'sessions' && f.data.id === session.id && f.data.status === 'idle')
+  await phone.call('sessions.prompt', {
+    id: session.id,
+    text: 'check this',
+    files: [{ name: '../notes.txt', mimeType: 'text/plain', data: Buffer.from('hello file').toString('base64') }]
+  })
+  const user = await phone.sessionEvent(session.id, (e) => e.kind === 'user')
+  assert.deepEqual(user.files, ['notes.txt'])
+  await phone.sessionEvent(session.id, (e) => e.kind === 'turn_end')
+  const uploads = fs.readdirSync(path.join(dir, '.dsh-go-uploads'))
+  assert.equal(uploads.length, 1)
+  assert.ok(uploads[0].endsWith('-notes.txt'))
+  assert.equal(fs.readFileSync(path.join(dir, '.dsh-go-uploads', uploads[0]), 'utf8'), 'hello file')
+})
+
+test('sessions.watch enforces a byte budget so large histories stay bounded', async (t) => {
+  const { d, phone, dir } = await setup(t)
+  const { session } = await phone.call('sessions.new', { agent: 'fake', cwd: dir })
+  const s = d.sessions.get(session.id)
+  for (let i = 0; i < 20; i++) {
+    s.append({ kind: 'update', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'x'.repeat(200) } } })
+  }
+  const small = s.since(0, 1500, 1000)
+  assert.equal(small.truncated, true)
+  assert.ok(small.events.length > 0 && small.events.length < 20)
+  assert.equal(small.events[small.events.length - 1].seq, s.seq)
+})
+
+test('sessions.rename updates and broadcasts the session title', async (t) => {
+  const { phone, dir } = await setup(t)
+  const { session } = await phone.call('sessions.new', { agent: 'fake', cwd: dir })
+  const renamed = await phone.call('sessions.rename', { id: session.id, title: '  My   Title  ' })
+  assert.equal(renamed.session.title, 'My Title')
+  const { sessions } = await phone.call('sessions.list')
+  assert.equal(sessions[0].title, 'My Title')
+})
+
+test('sessions.setModel and sessions.setConfig update ACP configOptions and broadcast', async (t) => {
+  const { phone, dir } = await setup(t)
+  assert.ok(phone.hello.caps.includes('agents.config.v1'))
+  const { session } = await phone.call('sessions.new', { agent: 'fake', cwd: dir })
+  const idle = await phone.event((f) => f.name === 'sessions' && f.data.id === session.id && f.data.status === 'idle')
+  assert.equal(idle.data.configOptions[0].currentValue, 'sonnet')
+
+  const modelRes = await phone.call('sessions.setModel', { id: session.id, modelId: 'opus' })
+  assert.equal(modelRes.session.configOptions[0].currentValue, 'opus')
+
+  const cfgRes = await phone.call('sessions.setConfig', { id: session.id, configId: 'thought_level', value: 'high' })
+  assert.equal(cfgRes.session.configOptions[1].currentValue, 'high')
+})
+
+test('sessions.refreshConfig loads missing configOptions and preserves chosen model/effort across restart', async (t) => {
+  const { d, phone, dir } = await setup(t)
+  const { session } = await phone.call('sessions.new', { agent: 'fake', cwd: dir })
+  await phone.event((f) => f.name === 'sessions' && f.data.id === session.id && f.data.status === 'idle')
+  await phone.call('sessions.setModel', { id: session.id, modelId: 'opus' })
+  await phone.call('sessions.setConfig', { id: session.id, configId: 'thought_level', value: 'high' })
+
+  // Stop process to simulate daemon restart; fake agent resets to sonnet/medium on session/load.
+  const s = d.sessions.get(session.id)
+  await s.stopProcess()
+  const refreshed = await phone.call('sessions.refreshConfig', { id: session.id })
+  assert.equal(refreshed.session.status, 'idle')
+  assert.equal(refreshed.session.configOptions[0].currentValue, 'opus')
+  assert.equal(refreshed.session.configOptions[1].currentValue, 'high')
+
+  // Simulate a legacy session persisted without configOptions/models and an adapter that emits config_option_update during replay.
+  await s.stopProcess()
+  delete s.meta.configOptions
+  delete s.meta.models
+  const loaded = await phone.call('sessions.refreshConfig', { id: session.id, env: { FAKE_LOAD_CONFIG_NOTIFY: '1' } })
+  assert.ok(Array.isArray(loaded.session.configOptions) && loaded.session.configOptions.length === 2)
+  assert.equal(loaded.session.configOptions[0].currentValue, 'sonnet')
+})
+
+test('antigravity exposes and updates toolPermission in settings.json without clobbering other keys', async (t) => {
+  const settingsDir = tmpDir()
+  const settingsFile = path.join(settingsDir, 'settings.json')
+  fs.writeFileSync(settingsFile, JSON.stringify({ model: 'Gemini 4 Neon (High)', toolPermission: 'request-review', custom: 1 }, null, 2))
+  const { dir, phone } = await setup(t, { env: { DSH_GO_LINK_AGY_SETTINGS: settingsFile } })
+  // Override antigravity in agents.json to run our fake ACP agent so the test does not need real agy.
+  const agentsPath = path.join(dir, 'agents.json')
+  const agents = JSON.parse(fs.readFileSync(agentsPath, 'utf8'))
+  agents.antigravity = { name: 'Antigravity', needs: '', command: [process.execPath, FAKE], bypass: { args: ['--skip'] } }
+  fs.writeFileSync(agentsPath, JSON.stringify(agents))
+  // Wait out/clear agentCache by creating directly via daemon with fresh registry? Setup runs with a 3s cache; let's expire it via a tiny call after or override before setup.
+  // Actually let's check: setup already read agents.json on demand, and we haven't called agents.list yet!
+  const { session } = await phone.call('sessions.new', { agent: 'antigravity', cwd: dir })
+  const idle = await phone.event((f) => f.name === 'sessions' && f.data.id === session.id && f.data.status === 'idle')
+  const tp = idle.data.configOptions.find((o) => o.id === 'tool_permission')
+  assert.ok(tp)
+  assert.equal(tp.category, 'tool_permission')
+  assert.equal(tp.currentValue, 'request-review')
+
+  const updated = await phone.call('sessions.setConfig', { id: session.id, configId: 'tool_permission', value: 'proceed-in-sandbox' })
+  assert.equal(updated.session.status, 'stopped')
+  assert.equal(updated.session.configOptions.find((o) => o.id === 'tool_permission').currentValue, 'proceed-in-sandbox')
+
+  const saved = JSON.parse(fs.readFileSync(settingsFile, 'utf8'))
+  assert.equal(saved.toolPermission, 'proceed-in-sandbox')
+  assert.equal(saved.model, 'Gemini 4 Neon (High)')
+  assert.equal(saved.custom, 1)
+
+  await assert.rejects(() => phone.call('sessions.setConfig', { id: session.id, configId: 'tool_permission', value: 'bogus' }), { code: 'bad_config' })
+})

@@ -5,11 +5,14 @@
 import 'dart:async';
 import 'dart:math';
 
+import 'package:dsh_app/phone/operator/phone_operator_credentials.dart';
 import 'package:dsh_app/state/provider_keys.dart';
 import 'package:dsh_app/state/providers_state.dart';
 import 'package:dsh_app/state/settings_state.dart';
 import 'package:dsh_client/dsh_client.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -176,6 +179,7 @@ void main() {
       expect(formatTokens(1048576), '1M');
       expect(formatTokens(1000000), '1M');
       expect(formatTokens(32000), '32K');
+      expect(formatTokens(128000), '128K', reason: 'also 125 × 1024; the decimal reading wins');
       expect(formatTokens(4097), '4097');
     });
 
@@ -191,7 +195,7 @@ void main() {
 
     test('discovery failures name what to fix, in Chinese', () {
       expect(copy('https://gw.example.com/v1/models answered 401; check the API key'), 'API Key 无效或没有权限');
-      expect(copy('https://gw.example.com/models answered 404'), '找不到模型列表，检查 Base URL');
+      expect(copy('https://gw.example.com/models answered 404'), '找不到模型列表。检查 Base URL；有的服务不提供模型列表，可以手动添加模型');
       expect(copy('https://gw.example.com/v1/models answered 429'), '请求太频繁，稍后再试');
       expect(copy('https://gw.example.com/v1/models answered 502'), '服务暂时不可用（502）');
       expect(copy('https://gw.example.com/v1/models answered 418'), '服务返回了 418');
@@ -276,16 +280,19 @@ void main() {
   });
 
   group('writes', () {
+    setUp(() => FlutterSecureStorage.setMockInitialValues({}));
     late FakeProviderBackend backend;
     late MemoryProviderKeyVault vault;
     late ProviderContainer container;
 
-    ProviderContainer start(FakeProviderBackend b) {
+    ProviderContainer start(FakeProviderBackend b, {PhoneOperatorCredentialStore? binding}) {
       backend = b;
       vault = MemoryProviderKeyVault();
       final c = ProviderContainer(
         overrides: [
           providerBackendProvider.overrideWithValue(b),
+          if (binding != null)
+            providerActionsProvider.overrideWith((ref) => ProviderActions(ref, bindingStore: binding)),
           providerKeyVaultProvider.overrideWithValue(vault),
           settingsProvider.overrideWith(_LoadedSettings.new),
         ],
@@ -343,6 +350,29 @@ void main() {
       expect(backend.stored, {'CUSTOM_MY_GATEWAY_API_KEY': 'sk-gw-new'});
       expect(vault.data, isEmpty);
       expect(container.read(settingsProvider).customProviderIds, isEmpty);
+    });
+
+    test('failed Android binding retains both saved keys and retries the same route at its new revision', () async {
+      final originalPlatform = debugDefaultTargetPlatformOverride;
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = originalPlatform);
+      final binding = _Binding();
+      container = start(FakeProviderBackend(), binding: binding);
+      await container.read(customProvidersProvider.future);
+      final actions = container.read(providerActionsProvider);
+      await expectLater(
+        actions.save(draft),
+        throwsA(isA<ProviderFailure>().having((error) => error.savedId, 'savedId', 'custom-my-gateway')),
+      );
+      expect(backend.stored['CUSTOM_MY_GATEWAY_API_KEY'], draft.apiKey);
+      expect(vault.data['custom-my-gateway'], draft.apiKey);
+      binding.fail = false;
+      final snapshot = (await container.read(customProvidersProvider.future))!;
+      final saved = snapshot.byId('custom-my-gateway')!;
+      expect(await actions.save(draft, existing: saved), saved.id);
+      expect(backend.callNames.where((c) => c == 'create'), hasLength(1));
+      expect(backend.calls.firstWhere((c) => c.$1 == 'update').$2['expectedRevision'], snapshot.revision);
+      expect(binding.boundRef, saved.keyRef);
     });
 
     test('a failed key write reports the id that was saved', () async {
@@ -626,4 +656,22 @@ void main() {
 class _LoadedSettings extends SettingsController {
   @override
   AppSettings build() => const AppSettings(loaded: true);
+}
+
+class _Binding extends PhoneOperatorCredentialStore {
+  bool fail = true;
+  String? boundRef;
+
+  @override
+  Future<void> save(
+    String route, {
+    required ProviderApi api,
+    required String baseUrl,
+    required String keyRef,
+    required String key,
+    Map<String, String> headers = const {},
+  }) async {
+    if (fail) throw StateError('secure storage unavailable');
+    boundRef = keyRef;
+  }
 }

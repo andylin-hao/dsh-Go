@@ -66,9 +66,6 @@ object LaunchScreen {
     /** How long `begin` waits for the icon before answering without it. */
     private const val ICON_WAIT_MS = 600L
 
-    /** How long `begin` waits for LaunchStart to decide whether it starts the engine. */
-    private const val START_WAIT_MS = 400L
-
     /** The engine already ran when this process's first activity was created. */
     @Volatile private var engineRunningAtLaunch = false
 
@@ -298,8 +295,6 @@ object LaunchScreen {
             } catch (_: Exception) {
                 null
             }
-            val deadline = SystemClock.elapsedRealtime() + START_WAIT_MS
-            while (LaunchStart.decided == null && SystemClock.elapsedRealtime() < deadline) Thread.sleep(10)
             val phaseNow = context?.let { c -> runCatching { RuntimeController.get(c).phase.wire }.getOrNull() }
             val cold = LaunchEngine.cold(engineRunningAtLaunch, LaunchStart.decided, phaseNow)
             main.post { result.success(base + mapOf("icon" to pixels, "coldEngine" to cold)) }
@@ -315,7 +310,7 @@ object LaunchScreen {
                 val px = LaunchGeometry.iconPx(metrics.density)
                 val variant = runCatching { LauncherIconPlugin.current(context) }.getOrDefault(LauncherIcons.MIST)
                 val dark = LaunchThemeSync.dark(context)
-                val next = if (sdk >= 33) LaunchThemes.next(variant, LaunchThemeSync.custom(context), dark) else null
+                val next = if (sdk >= 33) LaunchThemes.next(LaunchThemeSync.custom(context), dark) { variant } else null
                 val res = mipmapOf(variant)
                 mapOf(
                     "active" to true,

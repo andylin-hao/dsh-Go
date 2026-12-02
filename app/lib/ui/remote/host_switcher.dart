@@ -71,6 +71,7 @@ class HostChip extends ConsumerWidget {
 /// with its state; picking one makes it active. [onManage] opens the remote
 /// page.
 Future<void> showHostSheet(BuildContext context, {required VoidCallback onManage}) {
+  unawaited(ProviderScope.containerOf(context, listen: false).read(hostsProvider.notifier).ready);
   return showAppSheet<void>(context, isScrollControlled: true, builder: (sheet) => HostSheet(onManage: onManage));
 }
 
@@ -169,7 +170,7 @@ class HostSheet extends ConsumerWidget {
                     onTap: () {
                       final navigator = Navigator.of(context);
                       navigator.pop();
-                      unawaited(navigator.push(MaterialPageRoute<void>(builder: (_) => const CompanionPage())));
+                      unawaited(navigator.push(MaterialPageRoute<void>(builder: (_) => const CompanionPage(sections: true))));
                     },
                   ),
                   SettingsTile(

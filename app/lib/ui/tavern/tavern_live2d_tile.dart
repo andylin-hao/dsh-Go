@@ -10,6 +10,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../companion/companion_pack.dart';
+import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../tavern/tavern_live2d.dart';
 import '../features/feature_kit.dart' show QuietSpinner;
@@ -76,6 +77,7 @@ class _TavernLive2dTileState extends ConsumerState<TavernLive2dTile> {
   }
 
   Future<void> _remove(CompanionPackStore store) async {
+    Feel.thud();
     setState(() => _busy = true);
     try {
       await removeTavernLive2d(store);
@@ -93,8 +95,6 @@ class _TavernLive2dTileState extends ConsumerState<TavernLive2dTile> {
     final store = ref.watch(tavernLive2dProvider(_id)).value;
     return SettingsTile(
       key: const ValueKey('tavern-live2d'),
-      icon: AppIcons.pet,
-      tinted: false,
       title: l10n.tavernLive2d,
       subtitle: l10n.tavernLive2dSubtitle,
       value: _busy

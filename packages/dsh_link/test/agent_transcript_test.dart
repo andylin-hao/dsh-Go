@@ -199,4 +199,138 @@ void main() {
     expect(AgentHistory.fromJson(null).entries, isEmpty);
     expect(AgentHistory.fromJson({'listed': false, 'error': 'timeout'}).error, 'timeout');
   });
+
+  test('user files, tool clipping and maxItems trimming keep indices valid', () {
+    final t = AgentTranscript(maxItems: 4);
+    t.apply({'seq': 1, 'kind': 'user', 'text': 'hi', 'images': 1, 'files': ['a.txt', 'b.pdf']});
+    expect((t.items.single as AgentUserItem).files, ['a.txt', 'b.pdf']);
+    expect((t.items.single as AgentUserItem).images, 1);
+
+    t.apply(
+      upd(2, {
+        'sessionUpdate': 'tool_call',
+        'toolCallId': 'big',
+        'title': 'Big output',
+        'status': 'completed',
+        'content': [
+          {
+            'type': 'content',
+            'content': {'type': 'text', 'text': 'z' * 20000},
+          },
+        ],
+      }),
+    );
+    final toolText = ((t.items.last as AgentToolItem).content.single as AgentToolText).text;
+    expect(toolText.length, lessThan(17000));
+    expect(toolText, endsWith('…'));
+
+    // Push past maxItems=4 while keeping streaming buffer intact.
+    t.apply({'seq': 3, 'kind': 'user', 'text': 'u2'});
+    t.apply({'seq': 4, 'kind': 'user', 'text': 'u3'});
+    t.apply(
+      upd(5, {
+        'sessionUpdate': 'agent_message_chunk',
+        'content': {'type': 'text', 'text': 'part1-'},
+      }),
+    );
+    t.apply(
+      upd(6, {
+        'sessionUpdate': 'agent_message_chunk',
+        'content': {'type': 'text', 'text': 'part2'},
+      }),
+    );
+    expect(t.items.length, 4);
+    expect((t.items.last as AgentTextItem).text, 'part1-part2');
+  });
+
+  test('session models and ACP configOptions parse grouped choices and booleans', () {
+    final s = AgentSessionInfo.fromJson({
+      'id': 's1',
+      'agent': 'claude-code',
+      'models': {
+        'currentModelId': 'sonnet',
+        'availableModels': [
+          {'modelId': 'sonnet', 'name': 'Claude Sonnet', 'description': 'Balanced'},
+          {'modelId': 'opus', 'name': 'Claude Opus'},
+        ],
+      },
+      'configOptions': [
+        {
+          'id': 'model',
+          'name': 'Model',
+          'category': 'model',
+          'type': 'select',
+          'currentValue': 'opus',
+          'options': [
+            {
+              'group': 'recommended',
+              'name': 'Recommended',
+              'options': [
+                {'value': 'opus', 'name': 'Opus 4.6', 'description': 'Most capable'},
+                {'value': 'sonnet', 'name': 'Sonnet 4.6'},
+              ],
+            },
+          ],
+        },
+        {
+          'id': 'thought_level',
+          'name': 'Reasoning',
+          'category': 'thought_level',
+          'type': 'select',
+          'currentValue': 'high',
+          'options': [
+            {'value': 'low', 'name': 'Low'},
+            {'value': 'high', 'name': 'High'},
+          ],
+        },
+        {'id': 'fast_mode', 'name': 'Fast mode', 'type': 'boolean', 'currentValue': true},
+      ],
+    })!;
+    expect(s.models.map((m) => m.id), ['sonnet', 'opus']);
+    expect(s.model, 'sonnet');
+    expect(s.configOptions, hasLength(3));
+    expect(s.modelConfig?.id, 'model');
+    expect(s.modelConfig?.choices.first.group, 'Recommended');
+    expect(s.currentModelId, 'opus');
+    expect(s.currentModelName, 'Opus 4.6');
+    expect(s.effortConfig?.id, 'thought_level');
+    expect(s.currentEffort, 'high');
+    expect(s.effectiveModels.map((m) => m.value), ['opus', 'sonnet']);
+    expect(s.extraConfigOptions.map((o) => o.id), ['fast_mode']);
+    expect(s.configOptions.last.isBoolean, isTrue);
+    expect(s.configOptions.last.boolValue, isTrue);
+    expect(s.hasConfigurableOptions, isTrue);
+    expect(s.needsConfigRefresh, isFalse);
+
+    final stoppedLegacy = AgentSessionInfo.fromJson({
+      'id': 's2',
+      'agent': 'antigravity',
+      'status': 'stopped',
+      'modes': {
+        'currentModeId': 'default',
+        'availableModes': [
+          {'id': 'default', 'name': 'Default'},
+          {'id': 'plan', 'name': 'Plan'},
+        ],
+      },
+      'configOptions': [
+        {
+          'id': 'tool_permission',
+          'name': 'Tool permission',
+          'category': 'tool_permission',
+          'type': 'select',
+          'currentValue': 'request-review',
+          'options': [
+            {'value': 'request-review', 'name': 'Request review'},
+            {'value': 'always-proceed', 'name': 'Always proceed'},
+          ],
+        },
+      ],
+    })!;
+    expect(stoppedLegacy.needsConfigRefresh, isTrue);
+    expect(stoppedLegacy.toolPermissionConfig?.currentValue, 'request-review');
+    expect(stoppedLegacy.extraConfigOptions, isEmpty);
+    expect(stoppedLegacy.effectiveModes.map((m) => m.value), ['default', 'plan']);
+    expect(stoppedLegacy.currentModeId, 'default');
+  });
 }

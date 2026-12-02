@@ -58,6 +58,110 @@ class AgentMode {
   final String? description;
 }
 
+/// One model an ACP agent offers (`models.availableModels`).
+class AgentModelOption {
+  const AgentModelOption(this.id, this.name, [this.description]);
+
+  final String id;
+  final String name;
+  final String? description;
+}
+
+/// One selectable value of an [AgentConfigOption].
+class AgentConfigChoice {
+  const AgentConfigChoice({required this.value, required this.name, this.description, this.group});
+
+  final String value;
+  final String name;
+  final String? description;
+  final String? group;
+}
+
+/// One ACP session configuration option (`configOptions`: model, mode, thought_level, fast mode…).
+class AgentConfigOption {
+  const AgentConfigOption({
+    required this.id,
+    required this.name,
+    this.description,
+    this.category,
+    this.type = 'select',
+    this.currentValue,
+    this.choices = const [],
+  });
+
+  static AgentConfigOption? fromJson(Object? v) {
+    final m = _m(v);
+    final id = _s(m['id']);
+    if (id == null) return null;
+    final choices = <AgentConfigChoice>[];
+    for (final raw in _l(m['options'])) {
+      final o = _m(raw);
+      if (o['options'] is List) {
+        final groupName = _s(o['name']) ?? _s(o['group']);
+        for (final sub in _l(o['options'])) {
+          final s = _m(sub);
+          final value = _s(s['value']);
+          if (value != null) {
+            choices.add(
+              AgentConfigChoice(
+                value: value,
+                name: _s(s['name']) ?? value,
+                description: _s(s['description']),
+                group: groupName,
+              ),
+            );
+          }
+        }
+      } else {
+        final value = _s(o['value']);
+        if (value != null) {
+          choices.add(AgentConfigChoice(value: value, name: _s(o['name']) ?? value, description: _s(o['description'])));
+        }
+      }
+    }
+    final rawVal = m['currentValue'];
+    final current = switch (rawVal) {
+      final String s when s.isNotEmpty => s,
+      final bool b => b ? 'true' : 'false',
+      _ => null,
+    };
+    return AgentConfigOption(
+      id: id,
+      name: _s(m['name']) ?? id,
+      description: _s(m['description']),
+      category: _s(m['category']),
+      type: _s(m['type']) ?? 'select',
+      currentValue: current,
+      choices: choices,
+    );
+  }
+
+  final String id;
+  final String name;
+  final String? description;
+
+  /// Standard ACP categories: `'model'`, `'mode'`, `'thought_level'`, or adapter-specific.
+  final String? category;
+
+  /// `'select'` or `'boolean'`.
+  final String type;
+  final String? currentValue;
+  final List<AgentConfigChoice> choices;
+
+  bool get isBoolean => type == 'boolean';
+  bool get boolValue => currentValue == 'true' || currentValue == 'on';
+
+  /// Friendly display name of [currentValue], if found in [choices].
+  String? get currentName {
+    final cur = currentValue;
+    if (cur == null) return null;
+    for (final c in choices) {
+      if (c.value == cur) return c.name;
+    }
+    return cur;
+  }
+}
+
 /// One session (`sessions.list`, `sessions` notices).
 class AgentSessionInfo {
   const AgentSessionInfo({
@@ -71,6 +175,9 @@ class AgentSessionInfo {
     this.seq = 0,
     this.modes = const [],
     this.mode,
+    this.models = const [],
+    this.model,
+    this.configOptions = const [],
     this.pending = const [],
     this.bypass = false,
     this.agentSessionId,
@@ -81,6 +188,7 @@ class AgentSessionInfo {
     final id = _s(m['id']);
     if (id == null) return null;
     final modes = _m(m['modes']);
+    final models = _m(m['models']);
     return AgentSessionInfo(
       id: id,
       agent: _s(m['agent']) ?? '',
@@ -95,6 +203,13 @@ class AgentSessionInfo {
           if (_s(_m(x)['id']) case final id?) AgentMode(id, _s(_m(x)['name']) ?? id, _s(_m(x)['description'])),
       ],
       mode: _s(modes['currentModeId']),
+      models: [
+        for (final x in _l(models['availableModels']))
+          if (_s(_m(x)['modelId']) ?? _s(_m(x)['id']) case final mid?)
+            AgentModelOption(mid, _s(_m(x)['name']) ?? mid, _s(_m(x)['description'])),
+      ],
+      model: _s(models['currentModelId']),
+      configOptions: [for (final x in _l(m['configOptions'])) ?AgentConfigOption.fromJson(x)],
       pending: [for (final p in _l(m['pending'])) ?_s(p)],
       bypass: m['bypass'] == true,
       agentSessionId: _s(m['agentSessionId']),
@@ -113,6 +228,9 @@ class AgentSessionInfo {
   final int seq;
   final List<AgentMode> modes;
   final String? mode;
+  final List<AgentModelOption> models;
+  final String? model;
+  final List<AgentConfigOption> configOptions;
 
   /// Permission requests waiting for the person.
   final List<String> pending;
@@ -125,6 +243,105 @@ class AgentSessionInfo {
   final String? agentSessionId;
 
   bool get busy => status == 'running' || status == 'starting';
+
+  /// The model selector inside [configOptions], if the adapter exposes one.
+  AgentConfigOption? get modelConfig {
+    for (final o in configOptions) {
+      if (o.category == 'model' || o.id == 'model') return o;
+    }
+    return null;
+  }
+
+  /// The reasoning / thinking depth option inside [configOptions], if the adapter exposes one.
+  AgentConfigOption? get effortConfig {
+    for (final o in configOptions) {
+      if (o.category == 'thought_level' || o.id == 'thought_level' || o.id == 'reasoning_effort' || o.id == 'effort') {
+        return o;
+      }
+    }
+    return null;
+  }
+
+  /// The mode selector inside [configOptions], if the adapter exposes one.
+  AgentConfigOption? get modeConfig {
+    for (final o in configOptions) {
+      if (o.category == 'mode' || o.id == 'mode') return o;
+    }
+    return null;
+  }
+
+  /// The tool permission policy inside [configOptions] (e.g. Antigravity's `toolPermission`).
+  AgentConfigOption? get toolPermissionConfig {
+    for (final o in configOptions) {
+      if (o.category == 'tool_permission' || o.id == 'tool_permission') return o;
+    }
+    return null;
+  }
+
+  /// All other adapter-specific config options (e.g. Fast mode, Collaboration mode, Agent).
+  List<AgentConfigOption> get extraConfigOptions {
+    final modelOpt = modelConfig;
+    final effortOpt = effortConfig;
+    final modeOpt = modeConfig;
+    final toolPermOpt = toolPermissionConfig;
+    return [
+      for (final o in configOptions)
+        if (!identical(o, modelOpt) &&
+            !identical(o, effortOpt) &&
+            !identical(o, modeOpt) &&
+            !identical(o, toolPermOpt) &&
+            (o.isBoolean || o.choices.isNotEmpty))
+          o,
+    ];
+  }
+
+  /// Switchable models from [modelConfig] (preferred) or legacy [models].
+  List<AgentConfigChoice> get effectiveModels {
+    final cfg = modelConfig;
+    if (cfg != null && cfg.choices.isNotEmpty) return cfg.choices;
+    return [for (final m in models) AgentConfigChoice(value: m.id, name: m.name, description: m.description)];
+  }
+
+  /// Switchable permission modes from [modeConfig] (preferred) or legacy [modes].
+  List<AgentConfigChoice> get effectiveModes {
+    final cfg = modeConfig;
+    if (cfg != null && cfg.choices.isNotEmpty) return cfg.choices;
+    return [for (final m in modes) AgentConfigChoice(value: m.id, name: m.name, description: m.description)];
+  }
+
+  /// Currently selected model id (from [modelConfig] or legacy [model]).
+  String? get currentModelId => modelConfig?.currentValue ?? model;
+
+  /// Display name of the currently active model (from [modelConfig] or legacy [models]).
+  String? get currentModelName {
+    final cfg = modelConfig;
+    if (cfg != null) return cfg.currentName;
+    final cur = model;
+    if (cur == null) return null;
+    for (final m in models) {
+      if (m.id == cur) return m.name;
+    }
+    return cur;
+  }
+
+  /// Currently selected effort / thinking depth id, if exposed.
+  String? get currentEffort => effortConfig?.currentValue;
+
+  /// Friendly display name of the currently selected effort, if exposed.
+  String? get currentEffortName => effortConfig?.currentName;
+
+  /// Currently selected mode id (from [modeConfig] or legacy [mode]).
+  String? get currentModeId => modeConfig?.currentValue ?? mode;
+
+  /// True when this stopped session has not yet loaded its ACP model list (e.g. saved
+  /// before `agents.config.v1` or after a daemon restart before `session/load`).
+  bool get needsConfigRefresh => status == 'stopped' && effectiveModels.isEmpty;
+
+  /// Whether this session exposes any switchable model, config option, or multiple modes.
+  bool get hasConfigurableOptions =>
+      models.isNotEmpty ||
+      configOptions.any((o) => o.isBoolean || o.choices.isNotEmpty) ||
+      modes.length > 1;
 
   /// The folder's last part, for a subtitle.
   String get folder {
@@ -194,11 +411,12 @@ sealed class AgentItem {
 }
 
 final class AgentUserItem extends AgentItem {
-  const AgentUserItem(this.seq, this.text, {this.images = 0});
+  const AgentUserItem(this.seq, this.text, {this.images = 0, this.files = const []});
 
   final int seq;
   final String text;
   final int images;
+  final List<String> files;
 
   @override
   String get key => 'u$seq';
@@ -346,18 +564,25 @@ final class AgentNoticeItem extends AgentItem {
   String get key => 'n$seq';
 }
 
+const _maxToolTextChars = 16000;
+const _maxToolDiffChars = 32000;
+
+String _clip(String s, int max) => s.length > max ? '${s.substring(0, max)}…' : s;
+
 List<AgentToolContent> _content(Object? v) => [
   for (final c in _l(v))
     if (_m(c) case final m)
       switch (m['type']) {
         'content' => switch (_m(m['content'])) {
-          final b when b['type'] == 'text' && b['text'] is String => AgentToolText(b['text'] as String),
+          final b when b['type'] == 'text' && b['text'] is String => AgentToolText(
+            _clip(b['text'] as String, _maxToolTextChars),
+          ),
           _ => null,
         },
         'diff' when m['path'] is String => AgentToolDiff(
           m['path'] as String,
-          _s(m['oldText']),
-          '${m['newText'] ?? ''}',
+          _s(m['oldText']) == null ? null : _clip(_s(m['oldText'])!, _maxToolDiffChars),
+          _clip('${m['newText'] ?? ''}', _maxToolDiffChars),
         ),
         'terminal' when m['terminalId'] is String => AgentToolTerminal(m['terminalId'] as String),
         _ => null,
@@ -375,42 +600,93 @@ String _blockText(Object? content) {
 
 /// Folds a session's events into [items]. Feed events in order; each `seq` applies once.
 class AgentTranscript {
-  final List<AgentItem> items = [];
+  AgentTranscript({this.maxItems = 300});
+
+  /// Bounds kept items so long sessions do not exhaust phone memory.
+  final int maxItems;
+
+  final List<AgentItem> _items = [];
   int lastSeq = 0;
 
   /// Index of the text item still receiving chunks (answer, thought); null after anything else.
   int? _answer;
   int? _thought;
+  StringBuffer? _answerBuf;
+  StringBuffer? _thoughtBuf;
   int? _plan;
   final _tools = <String, int>{};
   final _permissions = <String, int>{};
 
   bool get streaming => _answer != null || _thought != null;
 
+  /// Current transcript items, materializing any buffered streaming text once.
+  List<AgentItem> get items {
+    _flushBuffers();
+    return _items;
+  }
+
+  void _flushBuffers() {
+    if (_answer case final i? when _answerBuf != null && _answerBuf!.isNotEmpty) {
+      final t = _items[i] as AgentTextItem;
+      _items[i] = t._plus(_answerBuf.toString(), streaming: true);
+      _answerBuf!.clear();
+    }
+    if (_thought case final i? when _thoughtBuf != null && _thoughtBuf!.isNotEmpty) {
+      final t = _items[i] as AgentTextItem;
+      _items[i] = t._plus(_thoughtBuf.toString(), streaming: true);
+      _thoughtBuf!.clear();
+    }
+  }
+
+  void _trim() {
+    if (maxItems <= 0 || _items.length <= maxItems) return;
+    final drop = _items.length - maxItems;
+    _items.removeRange(0, drop);
+    int? shift(int? i) => i == null || i < drop ? null : i - drop;
+    _answer = shift(_answer);
+    if (_answer == null) _answerBuf = null;
+    _thought = shift(_thought);
+    if (_thought == null) _thoughtBuf = null;
+    _plan = shift(_plan);
+    _tools.removeWhere((_, i) => i < drop);
+    _tools.updateAll((_, i) => i - drop);
+    _permissions.removeWhere((_, i) => i < drop);
+    _permissions.updateAll((_, i) => i - drop);
+  }
+
   void reset() {
-    items.clear();
+    _items.clear();
     lastSeq = 0;
     // Text still streaming went with the items (closing it would index the emptied list).
     _answer = null;
     _thought = null;
+    _answerBuf = null;
+    _thoughtBuf = null;
     _plan = null;
     _tools.clear();
     _permissions.clear();
   }
 
-  void _closeText() {
-    for (final i in [_answer, _thought]) {
-      if (i == null) continue;
-      final t = items[i] as AgentTextItem;
-      items[i] = AgentTextItem(t.seq, t.text, thought: t.thought);
+  void _closeText({bool keepAnswer = false, bool keepThought = false}) {
+    _flushBuffers();
+    if (!keepAnswer && _answer != null) {
+      final t = _items[_answer!] as AgentTextItem;
+      _items[_answer!] = AgentTextItem(t.seq, t.text, thought: t.thought);
+      _answer = null;
+      _answerBuf = null;
     }
-    _answer = null;
-    _thought = null;
+    if (!keepThought && _thought != null) {
+      final t = _items[_thought!] as AgentTextItem;
+      _items[_thought!] = AgentTextItem(t.seq, t.text, thought: t.thought);
+      _thought = null;
+      _thoughtBuf = null;
+    }
   }
 
   void _add(AgentItem item) {
     _closeText();
-    items.add(item);
+    _items.add(item);
+    _trim();
   }
 
   /// One event (`{seq, kind, …}`) from `sessions.watch` or a `session` notice.
@@ -426,7 +702,8 @@ class AgentTranscript {
         lastSeq = seq;
       case 'user':
         _plan = null;
-        _add(AgentUserItem(seq, '${event['text'] ?? ''}', images: _i(event['images'])));
+        final files = [for (final f in _l(event['files'])) ?_s(f)];
+        _add(AgentUserItem(seq, '${event['text'] ?? ''}', images: _i(event['images']), files: files));
       case 'update':
         _update(seq, _m(event['update']));
       case 'permission':
@@ -443,12 +720,12 @@ class AgentTranscript {
             ],
           ),
         );
-        _permissions[id] = items.length - 1;
+        _permissions[id] = _items.length - 1;
       case 'permission_done':
         final i = _permissions[_s(event['requestId'])];
         if (i != null) {
-          final p = items[i] as AgentPermissionItem;
-          items[i] = AgentPermissionItem(
+          final p = _items[i] as AgentPermissionItem;
+          _items[i] = AgentPermissionItem(
             requestId: p.requestId,
             title: p.title,
             options: p.options,
@@ -459,10 +736,13 @@ class AgentTranscript {
       case 'turn_end':
         _closeText();
         final reason = _s(event['stopReason']) ?? 'end_turn';
-        if (reason != 'end_turn' && reason != 'error') items.add(AgentNoticeItem(seq, 'stopped', reason));
+        if (reason != 'end_turn' && reason != 'error') {
+          _items.add(AgentNoticeItem(seq, 'stopped', reason));
+          _trim();
+        }
         for (final e in _tools.entries) {
-          final t = items[e.value] as AgentToolItem;
-          if (t.running && reason == 'cancelled') items[e.value] = t.merge(const {'status': 'failed'});
+          final t = _items[e.value] as AgentToolItem;
+          if (t.running && reason == 'cancelled') _items[e.value] = t.merge(const {'status': 'failed'});
         }
       case 'error':
         _add(AgentNoticeItem(seq, 'error', _s(event['code']) ?? 'error', '${event['message'] ?? ''}'));
@@ -478,20 +758,24 @@ class AgentTranscript {
         final text = _blockText(u['content']);
         final open = thought ? _thought : _answer;
         if (open != null) {
-          items[open] = (items[open] as AgentTextItem)._plus(text, streaming: true);
+          if (thought) {
+            (_thoughtBuf ??= StringBuffer()).write(text);
+          } else {
+            (_answerBuf ??= StringBuffer()).write(text);
+          }
           return;
         }
         // A thought and an answer may interleave; anything else ends both.
-        final keep = thought ? _answer : _thought;
-        _closeText();
-        items.add(AgentTextItem(seq, text, thought: thought, streaming: true));
+        _closeText(keepAnswer: thought, keepThought: !thought);
+        _items.add(AgentTextItem(seq, text, thought: thought, streaming: true));
         if (thought) {
-          _thought = items.length - 1;
-          _answer = keep;
+          _thought = _items.length - 1;
+          _thoughtBuf = StringBuffer();
         } else {
-          _answer = items.length - 1;
-          _thought = keep;
+          _answer = _items.length - 1;
+          _answerBuf = StringBuffer();
         }
+        _trim();
       case 'user_message_chunk':
         // The daemon logs what the person sent (`user`) and drops session/load's replay; some agents
         // (Antigravity) also echo the prompt live. Showing it would repeat the message.
@@ -500,21 +784,21 @@ class AgentTranscript {
         final id = _s(u['toolCallId']) ?? '$seq';
         final existing = _tools[id];
         if (existing != null) {
-          items[existing] = (items[existing] as AgentToolItem).merge(u);
+          _items[existing] = (_items[existing] as AgentToolItem).merge(u);
           return;
         }
         _add(AgentToolItem(id: id, title: _s(u['title']) ?? id).merge(u));
-        _tools[id] = items.length - 1;
+        _tools[id] = _items.length - 1;
       case 'tool_call_update':
         final id = _s(u['toolCallId']);
         final i = _tools[id];
         if (i == null) {
           if (id == null) return;
           _add(AgentToolItem(id: id, title: _s(u['title']) ?? id).merge(u));
-          _tools[id] = items.length - 1;
+          _tools[id] = _items.length - 1;
           return;
         }
-        items[i] = (items[i] as AgentToolItem).merge(u);
+        _items[i] = (_items[i] as AgentToolItem).merge(u);
       case 'plan':
         final entries = [
           for (final e in _l(u['entries']))
@@ -522,10 +806,10 @@ class AgentTranscript {
         ];
         final at = _plan;
         if (at != null) {
-          items[at] = AgentPlanItem((items[at] as AgentPlanItem).seq, entries);
+          _items[at] = AgentPlanItem((_items[at] as AgentPlanItem).seq, entries);
         } else {
           _add(AgentPlanItem(seq, entries));
-          _plan = items.length - 1;
+          _plan = _items.length - 1;
         }
     }
   }

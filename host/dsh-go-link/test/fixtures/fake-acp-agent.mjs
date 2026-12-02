@@ -21,6 +21,31 @@ const request = (method, params) => new Promise((resolve) => {
 const update = (sessionId, u) => out({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: u } })
 const say = (sessionId, text) => update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } })
 const MODES = () => ({ currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }, { id: 'plan', name: 'Plan' }, { id: 'yolo', name: 'Yolo' }] })
+let currentConfig = [
+  {
+    id: 'model',
+    name: 'Model',
+    category: 'model',
+    type: 'select',
+    currentValue: 'sonnet',
+    options: [
+      { value: 'sonnet', name: 'Claude Sonnet' },
+      { value: 'opus', name: 'Claude Opus' }
+    ]
+  },
+  {
+    id: 'thought_level',
+    name: 'Reasoning',
+    category: 'thought_level',
+    type: 'select',
+    currentValue: 'medium',
+    options: [
+      { value: 'low', name: 'Low' },
+      { value: 'medium', name: 'Medium' },
+      { value: 'high', name: 'High' }
+    ]
+  }
+]
 
 function startMcp (server) {
   const child = spawn(server.command, server.args, { stdio: ['pipe', 'pipe', 'inherit'], env: process.env })
@@ -95,15 +120,19 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     case 'session/new':
       if (process.env.FAKE_AUTH === '1') return out({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'Authentication required' } })
       mcp = startMcp(msg.params.mcpServers[0])
-      return out({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's-1', modes: MODES() } })
+      return out({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's-1', modes: MODES(), configOptions: currentConfig } })
     case 'session/load': {
-      // Replays one turn; comes back in its default mode (the daemon restores what it had).
+      // Replays one turn; comes back in its default mode/config (the daemon restores what it had).
       mcp = startMcp(msg.params.mcpServers[0])
       const sid = msg.params.sessionId
       update(sid, { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'earlier ' } })
       update(sid, { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'question' } })
       say(sid, 'replayed history')
-      return out({ jsonrpc: '2.0', id: msg.id, result: { modes: MODES() } })
+      if (process.env.FAKE_LOAD_CONFIG_NOTIFY === '1') {
+        update(sid, { sessionUpdate: 'config_option_update', configOptions: currentConfig })
+        return out({ jsonrpc: '2.0', id: msg.id, result: { modes: MODES() } })
+      }
+      return out({ jsonrpc: '2.0', id: msg.id, result: { modes: MODES(), configOptions: currentConfig } })
     }
     case 'session/list': {
       const cwd = msg.params.cwd
@@ -128,6 +157,11 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     case 'session/set_mode':
       update(msg.params.sessionId, { sessionUpdate: 'current_mode_update', currentModeId: msg.params.modeId })
       return out({ jsonrpc: '2.0', id: msg.id, result: {} })
+    case 'session/set_config_option': {
+      currentConfig = currentConfig.map((o) => o.id === msg.params.configId ? { ...o, currentValue: msg.params.value } : o)
+      update(msg.params.sessionId, { sessionUpdate: 'config_option_update', configOptions: currentConfig })
+      return out({ jsonrpc: '2.0', id: msg.id, result: { configOptions: currentConfig } })
+    }
     default:
       if (msg.id !== undefined) out({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Method not found' } })
   }

@@ -57,6 +57,8 @@ internal class Capture(
     val typedTransitions: Long? = null,
     /** Delivered events for the same read; independent of the window-transition counter. */
     val typedEvents: Long? = null,
+    /** Node visits, including metadata root reads and invisible nodes; repeated reads count again. */
+    val visitedNodes: Int = 0,
 ) {
     fun native(ref: Int): AccessibilityNodeInfo? = natives.getOrNull(ref)
 
@@ -84,9 +86,10 @@ internal object TreeCapture {
         )
     }
 
-    private class State(val deadline: Long, val typedTransitions: Long?, val typedEvents: Long?) {
+    private class State(val deadline: Long, val typedTransitions: Long?, val typedEvents: Long?, val eventTexts: EventTexts?) {
         val natives = ArrayList<AccessibilityNodeInfo>(256)
         var count = 0
+        var visitedNodes = 0
         var typedFresh = true
         var truncated = false
         var partial = false
@@ -95,7 +98,7 @@ internal object TreeCapture {
     }
 
     fun capture(service: AccessibilityService, screen: Box, ownPackage: String, budgetMs: Long, typedTransitions: Long? = null, typedEvents: Long? = null): Capture {
-        val st = State(SystemClock.uptimeMillis() + budgetMs, typedTransitions, typedEvents)
+        val st = State(SystemClock.uptimeMillis() + budgetMs, typedTransitions, typedEvents, (service as? PhoneA11yService)?.eventTexts)
         val all = try { service.windows } catch (_: Throwable) { null }
         val sorted = all.orEmpty().sortedByDescending { it.layer }
         // Scan every window before the content loop can stop at an opaque app window.
@@ -119,7 +122,7 @@ internal object TreeCapture {
                     }
                     AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY -> {
                         val root = w.root
-                        try { refreshTyped(root, st); if (root?.packageName?.toString() != ownPackage) complete = false }
+                        try { if (root != null) st.visitedNodes++; refreshTyped(root, st); if (root?.packageName?.toString() != ownPackage) complete = false }
                         finally { root?.let(::release) }
                     }
                     else -> complete = false // IME, divider, magnifier or unknown overlay.
@@ -148,7 +151,7 @@ internal object TreeCapture {
                         // API 33 permits no prefetch. Older getRoot may prefetch
                         // internally; this code never inspects child/text data.
                         val root = if (Build.VERSION.SDK_INT >= 33) w.getRoot(0) else w.root
-                        try { refreshTyped(root, st); pkg = root?.packageName?.toString()?.takeIf { it.isNotBlank() } }
+                        try { if (root != null) st.visitedNodes++; refreshTyped(root, st); pkg = root?.packageName?.toString()?.takeIf { it.isNotBlank() } }
                         finally { root?.let(::release) }
                     } catch (_: Exception) {
                         // A failed root lookup establishes no package identity.
@@ -226,6 +229,7 @@ internal object TreeCapture {
             imageWindows = imageWindows.toList(),
             typedTransitions = st.typedTransitions.takeIf { st.typedFresh },
             typedEvents = st.typedEvents.takeIf { st.typedFresh },
+            visitedNodes = st.visitedNodes,
         )
     }
 
@@ -271,6 +275,7 @@ internal object TreeCapture {
     }
 
     private fun convert(node: AccessibilityNodeInfo, depth: Int, st: State, refresh: Boolean = true): UiNode? {
+        st.visitedNodes++
         if (refresh) refreshTyped(node, st)
         if (!node.isVisibleToUser) { release(node); return null }
         node.getBoundsInScreen(st.rect)
@@ -300,10 +305,16 @@ internal object TreeCapture {
         val roleHint = (extras?.getCharSequence("AccessibilityNodeInfo.roleDescription")
             ?: extras?.getCharSequence("AccessibilityNodeInfo.chromeRole"))?.toString()?.lowercase()
         val range = node.rangeInfo
+        val showingHint = Build.VERSION.SDK_INT >= 26 && node.isShowingHintText
+        // An empty node text may only be what the app hands accessibility (see EventTexts).
+        val text = node.text?.toString().let { own ->
+            if (!own.isNullOrEmpty() || showingHint || node.isPassword) own
+            else st.eventTexts?.text(node)?.takeIf { it.isNotEmpty() } ?: own
+        }
         return UiNode(
             ref = ref,
             className = node.className?.toString().orEmpty(),
-            text = node.text?.toString(),
+            text = text,
             desc = node.contentDescription?.toString(),
             hint = if (Build.VERSION.SDK_INT >= 26) node.hintText?.toString() else null,
             viewId = node.viewIdResourceName,
@@ -319,7 +330,7 @@ internal object TreeCapture {
             enabled = node.isEnabled,
             password = node.isPassword,
             heading = Build.VERSION.SDK_INT >= 28 && node.isHeading,
-            showingHint = Build.VERSION.SDK_INT >= 26 && node.isShowingHintText,
+            showingHint = showingHint,
             scroll = scroll,
             roleHint = roleHint,
             stateDesc = if (Build.VERSION.SDK_INT >= 30) node.stateDescription?.toString() else null,

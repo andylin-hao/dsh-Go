@@ -78,8 +78,9 @@ class RemotePhoneSessions(
             McpServer.Dispatch.None -> reply(null)
             is McpServer.Dispatch.Reply -> reply(d.line)
             is McpServer.Dispatch.Call -> calls.execute { reply(d.run()) }
-            // Only this phone's engine ends DSH runs; an agent's turn ends through `remoteFinish`.
+            // Only this phone's engine ends DSH runs or queries phone skills; an agent's turn ends through `remoteFinish`.
             is McpServer.Dispatch.RunEnd -> reply(McpServer.error(d.id, McpServer.METHOD_NOT_FOUND, "Method not found"))
+            is McpServer.Dispatch.Skills -> reply(McpServer.error(d.id, McpServer.METHOD_NOT_FOUND, "Method not found"))
         }
     }
 

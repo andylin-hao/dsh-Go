@@ -35,6 +35,12 @@ void registerThirdPartyLicenses({String? os}) {
     yield LicenseEntryWithLineBreaks(<String>[
       'Lodash',
     ], await rootBundle.loadString('assets/licenses/lodash-4.17.21-LICENSE.txt'));
+    yield LicenseEntryWithLineBreaks(<String>[
+      'Zod',
+    ], await rootBundle.loadString('assets/licenses/zod-4.6.7-LICENSE.txt'));
+    yield LicenseEntryWithLineBreaks(<String>[
+      'YAML (eemeli/yaml)',
+    ], await rootBundle.loadString('assets/licenses/yaml-2.9.1-LICENSE.txt'));
     // The streaming recognizer's model, downloaded on demand (語音 › 实时识别). HarmonyOS
     // has no streaming recognizer (sherpa-onnx ships Android's libraries only).
     if (!harmony) {
@@ -67,6 +73,7 @@ const _inTheApk = <LicenseEntry>[
   LicenseEntryWithLineBreaks(<String>['Bouncy Castle'], _bouncyCastle),
   LicenseEntryWithLineBreaks(<String>['XZ for Java'], _xzForJava0bsd),
   LicenseEntryWithLineBreaks(<String>['AndroidX WebKit'], _androidxWebkitNotice + _apache2),
+  LicenseEntryWithLineBreaks(<String>['AndroidX Media3'], _androidxMedia3Notice + _apache2),
   LicenseEntryWithLineBreaks(<String>['ONNX Runtime'], _onnxRuntimeMit),
   // Speech models bundled as assets (app/android/app/src/main/assets/speech).
   LicenseEntryWithLineBreaks(<String>['Silero VAD'], _sileroMit),
@@ -231,6 +238,7 @@ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
 CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.''';
+
 /// Libraries.dev (UI effects in lib/ui/fx), commit 387b049.
 const _librariesDevMit = '''
 MIT License
@@ -328,6 +336,16 @@ which can be obtained at:
 /// AndroidX WebKit (`androidx.webkit:webkit`).
 const _androidxWebkitNotice = '''
 AndroidX WebKit
+Copyright The Android Open Source Project
+
+Licensed under the Apache License 2.0:
+
+''';
+
+/// AndroidX Media3 (`androidx.media3:media3-exoplayer`): the launch screen's and the wallpaper's
+/// clips.
+const _androidxMedia3Notice = '''
+AndroidX Media3
 Copyright The Android Open Source Project
 
 Licensed under the Apache License 2.0:

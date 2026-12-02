@@ -275,12 +275,10 @@ class DartSshTransport implements SshTransport, RemoteBootstrapShell {
   }
 
   @override
-  Future<RemoteExecResult> runBootstrap(String script, {required Duration timeout}) {
+  Future<RemoteExecResult> runBootstrap(String script, {required Duration timeout}) async {
     final random = Random.secure();
     final nonce = List.generate(16, (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
     final marker = 'DSHAPP_DONE_$nonce';
-    final out = _BootstrapOutput(marker, 'stdout');
-    final err = _BootstrapOutput(marker, 'stderr');
     // Each stream's frame follows all of that stream's script output,
     // including the log tail after an exited/timeout result.
     final trap =
@@ -289,8 +287,29 @@ class DartSshTransport implements SshTransport, RemoteBootstrapShell {
         'printf ${shQuote('\n$marker stderr %s\n')} "\$_dsh_status" >&2; '
         r'exit "$_dsh_status"';
     // Keep any login-profile EXIT handler outside this script's trap.
-    final command = loginShell('(\ntrap ${shQuote(trap)} 0\n$script\n)');
-    final completed = Completer<RemoteExecResult>();
+    final body = '(\ntrap ${shQuote(trap)} 0\n$script\n)';
+    final first = await _runBootstrapCommand(loginShell(body), timeout: timeout, marker: marker);
+    if (first.framed ||
+        first.result.stdout.contains('DSHAPP ') ||
+        RegExp(
+          r"'sh' is not recognized|sh: (command )?not found|command not found: sh|No such file or directory.*\bsh\b",
+        ).hasMatch(first.result.stderr)) {
+      return first.result;
+    }
+    // `sh -l` died before reaching our script (e.g. bash syntax in /etc/profile.d under dash):
+    // retry once with bash -lc / sh -c, matching `run()`.
+    final second = await _runBootstrapCommand(fallbackShell(body), timeout: timeout, marker: marker);
+    return (second.framed || second.result.stdout.contains('DSHAPP ')) ? second.result : first.result;
+  }
+
+  Future<({RemoteExecResult result, bool framed})> _runBootstrapCommand(
+    String command, {
+    required Duration timeout,
+    required String marker,
+  }) {
+    final out = _BootstrapOutput(marker, 'stdout');
+    final err = _BootstrapOutput(marker, 'stderr');
+    final completed = Completer<({RemoteExecResult result, bool framed})>();
     SSHSession? session;
     StreamSubscription<Uint8List>? stdoutSubscription;
     StreamSubscription<Uint8List>? stderrSubscription;
@@ -349,7 +368,7 @@ class DartSshTransport implements SshTransport, RemoteBootstrapShell {
         err.text(beforeFrame: framed),
       );
       cleanUp();
-      completed.complete(result);
+      completed.complete((result: result, framed: framed));
     }
 
     // One deadline includes opening the session. execute has no public

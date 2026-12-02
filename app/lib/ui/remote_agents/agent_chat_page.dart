@@ -1,21 +1,57 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:dsh_link/dsh_link.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/l10n.dart';
+import '../../speech/call/agent_call.dart';
+import '../../speech/read_aloud.dart';
+import '../../speech/voice_cloud.dart';
+import '../../state/account_state.dart';
+import '../../state/android_features.dart';
+import '../../state/attachments.dart';
+import '../../state/connection_state.dart';
 import '../../state/remote_agents_state.dart';
+import '../../state/streaming_asr_state.dart';
+import '../../state/streaming_pcm_state.dart';
+import '../../state/voice_model_state.dart';
+import '../../state/voice_settings.dart';
+import '../../state/voice_state.dart';
+import '../../usage/usage_stats.dart';
+import '../../voice/live_words.dart';
+import '../../voice/live_words_model.dart';
+import '../../voice/streaming_pcm.dart';
+import '../chat/composer.dart';
 import '../chat/render/diff_view.dart';
 import '../chat/render/markdown_body.dart';
+import '../chat/voice/voice_controller.dart';
+import '../chat/widgets/attachments.dart';
+import '../chat/widgets/message_actions.dart';
 import '../chat/widgets/user_bubble.dart';
 import '../common/brief_notice.dart';
 import '../common/risk_notice.dart';
 import '../phone/phone_widgets.dart';
+import '../speech/speech_ui.dart';
+import '../speech/voice_call_page.dart';
 import '../theme/app_icons.dart';
 import '../theme/theme.dart';
+import '../workspace/text_prompt.dart';
+import 'agent_config_sheet.dart';
 import 'agent_env_sheet.dart';
 import 'agents_page.dart' show agentStatusText;
+
+/// Max attachments per prompt sent over dsh-go-link (matches `MAX_FILES_PER_PROMPT` in daemon).
+const _maxAgentAttachments = 8;
+
+/// Max size of one uploaded attachment over the JSON-line link (8 MB).
+const _maxAgentFileBytes = 8 * 1024 * 1024;
+
+/// Max combined size of all attachments in one prompt (10 MB, stays under `linkMaxLine` after base64).
+const _maxAgentTotalBytes = 10 * 1024 * 1024;
 
 /// One agent session on a computer: what it says and does, its questions, and a composer.
 class AgentChatPage extends ConsumerStatefulWidget {
@@ -34,23 +70,269 @@ class AgentChatPage extends ConsumerStatefulWidget {
 
 class _AgentChatPageState extends ConsumerState<AgentChatPage> {
   final _input = TextEditingController();
+  final _focus = FocusNode();
   final _scroll = ScrollController();
+  final _showJump = ValueNotifier<bool>(false);
+  final _hasNew = ValueNotifier<bool>(false);
+
+  late final VoiceInputController _voice;
+  late final VoiceInputActiveController _voiceFlag;
+  late final ReadAloudController _readAloud;
+
+  List<DraftAttachment> _drafts = const [];
+  bool _sending = false;
+  bool _pinned = true;
+  bool _scrollScheduled = false;
 
   AgentChatKey get _key => (computer: widget.computer, session: widget.session);
+  String get _readPrefix => 'agent:${widget.computer}:${widget.session}:';
+
+  @override
+  void initState() {
+    super.initState();
+    _scroll.addListener(_onScroll);
+    _voice = VoiceInputController(
+      input: _input,
+      bridge: ref.read(voiceBridgeProvider),
+      mode: () async {
+        final mode = await ref.read(voiceSettingsProvider.notifier).ready();
+        return mounted && ref.read(harmonyLocalVoiceProvider) ? voiceModeOnHarmonyLocal(mode) : mode;
+      },
+      harmony: () => ref.read(operatingSystemProvider) == 'ohos',
+      cloud: (mode) => ref.read(voiceCloudProvider)(mode),
+      cloudLikely: () => ref.read(voiceCloudLikelyProvider)(),
+      signedIn: () => ref.read(accountProvider).signedIn,
+      liveWords: (onWords) async {
+        final pcm = ref.read(streamingPcmCaptureProvider);
+        final asr = ref.read(streamingAsrProvider);
+        try {
+          final chosen = await liveWordsModel(ref);
+          if (chosen == null || !mounted) return null;
+          final live = LiveWords(pcm, asr, chosen.model, StreamingPcmSource.dictation, onWords, trial: chosen.trial);
+          await live.start();
+          return live;
+        } on Object {
+          return null;
+        }
+      },
+      modelReady: () =>
+          mounted &&
+          ref.read(localConnectionProvider).value != null &&
+          ref.read(voiceModelProvider).status == VoiceModelStatus.ready,
+      client: () => mounted ? ref.read(localConnectionProvider).value?.client : null,
+      inputOwner: () => mounted ? _key : null,
+      onRecognized: () {
+        if (mounted) ref.read(usageStatsProvider.notifier).count(UsageCount.voice);
+      },
+    );
+    ref.listenManual(voiceModelProvider.select((s) => s.status == VoiceModelStatus.ready), (_, _) {
+      if (mounted && ref.read(localConnectionProvider).value != null) {
+        unawaited(_voice.refreshAfterModelChange());
+      }
+    });
+    _voiceFlag = ref.read(voiceInputActiveProvider.notifier);
+    _readAloud = ref.read(readAloudProvider.notifier);
+    _voice.addListener(_reportVoice);
+  }
+
+  void _reportVoice() => _voiceFlag.set(_voice.active);
 
   @override
   void dispose() {
+    _scroll.removeListener(_onScroll);
+    _voice.removeListener(_reportVoice);
+    _voice.dispose();
+    final flag = _voiceFlag;
+    final readAloud = _readAloud;
+    final prefix = _readPrefix;
+    scheduleMicrotask(() {
+      flag.set(false);
+      readAloud.stopWhere((id) => id.startsWith(prefix));
+    });
+    _showJump.dispose();
+    _hasNew.dispose();
     _input.dispose();
+    _focus.dispose();
     _scroll.dispose();
     super.dispose();
   }
 
   AgentChatController get _chat => ref.read(agentChatProvider(_key).notifier);
 
+  bool _atBottom([double slop = 24]) {
+    if (!_scroll.hasClients) return true;
+    final pos = _scroll.position;
+    return pos.maxScrollExtent - pos.pixels <= slop;
+  }
+
+  void _onScroll() {
+    if (!_scroll.hasClients) return;
+    final atBottom = _atBottom();
+    if (atBottom) {
+      _pinned = true;
+      if (_hasNew.value) _hasNew.value = false;
+      if (_showJump.value) _showJump.value = false;
+      return;
+    }
+    final far = !_atBottom(_showJump.value ? 24 : 160);
+    if (_showJump.value != far) _showJump.value = far;
+  }
+
+  bool _onScrollNotification(ScrollNotification n) {
+    if (n is UserScrollNotification && !_atBottom()) {
+      _pinned = false;
+    } else if (n is ScrollUpdateNotification && n.dragDetails != null && !_atBottom()) {
+      _pinned = false;
+    }
+    return false;
+  }
+
+  void _scheduleToBottom() {
+    if (!_pinned) {
+      if (!_hasNew.value) _hasNew.value = true;
+      return;
+    }
+    if (_scrollScheduled) return;
+    _scrollScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _scrollScheduled = false;
+      if (!mounted || !_pinned || !_scroll.hasClients) return;
+      _scroll.jumpTo(_scroll.position.maxScrollExtent);
+    });
+  }
+
+  void _jumpToBottom() {
+    _pinned = true;
+    _hasNew.value = false;
+    _showJump.value = false;
+    if (!_scroll.hasClients) return;
+    final pos = _scroll.position;
+    final dist = pos.maxScrollExtent - pos.pixels;
+    if (dist <= 0) return;
+    final reduced = AppMotion.reduced(context);
+    if (reduced || dist > 2000) {
+      _scroll.jumpTo(pos.maxScrollExtent);
+    } else {
+      unawaited(_scroll.animateTo(pos.maxScrollExtent, duration: AppMotion.standard, curve: AppMotion.std));
+    }
+  }
+
+  Future<void> _attach() async {
+    final room = _maxAgentAttachments - _drafts.length;
+    final allowFiles = ref.read(remoteAgentsProvider.notifier).hasFiles(widget.computer);
+    final source = await showAttachMenu(context, files: allowFiles);
+    if (!mounted || source == null) return;
+    if (room <= 0) {
+      showBriefNotice(context, appL10n.chatAttachmentLimit(_maxAgentAttachments));
+      return;
+    }
+    final picker = ref.read(attachmentPickerProvider);
+    final PickedAttachments picked;
+    try {
+      picked = switch (source) {
+        AttachSource.gallery => PickedAttachments(await picker.pickImages(limit: room)),
+        AttachSource.camera => PickedAttachments([?await picker.takePhoto()]),
+        AttachSource.files => await picker.pickFiles(limit: room, heldBytes: totalAttachmentBytes(_drafts)),
+      };
+    } on PlatformException catch (e) {
+      if (!mounted) return;
+      showBriefNotice(
+        context,
+        e.code.contains('denied') || e.code.contains('permission')
+            ? appL10n.chatAttachmentPermission
+            : appL10n.chatOpenAttachmentFailed,
+      );
+      return;
+    } catch (_) {
+      if (!mounted) return;
+      showBriefNotice(context, appL10n.chatReadFailed);
+      return;
+    }
+    if (!mounted) return;
+    _addDrafts(picked.attachments, problem: picked.problem);
+  }
+
+  void _pasteContent(KeyboardInsertedContent content) {
+    final data = content.data;
+    if (data == null || data.isEmpty) {
+      showBriefNotice(context, appL10n.chatReadImageFailed);
+      return;
+    }
+    final extension = switch (content.mimeType) {
+      'image/jpeg' => 'jpg',
+      'image/gif' => 'gif',
+      'image/webp' => 'webp',
+      _ => 'png',
+    };
+    _addDrafts([DraftAttachment.sniff('${appL10n.fileImageName}.$extension', data)]);
+  }
+
+  void _addDrafts(List<DraftAttachment> picked, {String? problem}) {
+    final l10n = context.l10n;
+    final allowFiles = ref.read(remoteAgentsProvider.notifier).hasFiles(widget.computer);
+    final room = _maxAgentAttachments - _drafts.length;
+    var heldBytes = totalAttachmentBytes(_drafts);
+    final ok = <DraftAttachment>[];
+    for (final a in picked) {
+      if (!a.isImage && !allowFiles) {
+        problem ??= l10n.agentsErrOther('files_unsupported');
+        continue;
+      }
+      if (a.size == 0) {
+        problem ??= appL10n.stateAttachmentEmpty(a.name);
+        continue;
+      }
+      if (a.size > _maxAgentFileBytes || heldBytes + a.size > _maxAgentTotalBytes) {
+        problem ??= l10n.agentsFileTooLarge;
+        continue;
+      }
+      if (ok.length < room) {
+        ok.add(a);
+        heldBytes += a.size;
+      } else {
+        problem ??= appL10n.chatAttachmentLimit(_maxAgentAttachments);
+      }
+    }
+    if (ok.isNotEmpty) setState(() => _drafts = [..._drafts, ...ok]);
+    if (problem != null) showBriefNotice(context, problem);
+  }
+
+  void _removeDraft(DraftAttachment a) {
+    setState(
+      () => _drafts = [
+        for (final d in _drafts)
+          if (d.id != a.id) d,
+      ],
+    );
+  }
+
   Future<void> _send() async {
+    if (_sending) return;
     final text = _input.text.trim();
-    if (text.isEmpty) return;
-    if (await _chat.send(text)) _input.clear();
+    if (text.isEmpty && _drafts.isEmpty) return;
+    final drafts = _drafts;
+    _readAloud.stop();
+    setState(() => _sending = true);
+    try {
+      final imageDrafts = <DraftAttachment>[];
+      final files = <Map<String, Object?>>[];
+      for (final d in drafts) {
+        if (d.isImage) {
+          imageDrafts.add(d);
+        } else {
+          files.add({'name': d.name, 'data': base64Encode(d.bytes), 'mimeType': d.mediaType ?? 'application/octet-stream'});
+        }
+      }
+      final ok = await _chat.send(text, imageDrafts: imageDrafts, files: files);
+      if (ok && mounted) {
+        _input.clear();
+        setState(() => _drafts = const []);
+        _pinned = true;
+        _scheduleToBottom();
+      }
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
   }
 
   Future<void> _toggleBypass(AgentSessionInfo info) async {
@@ -58,10 +340,25 @@ class _AgentChatPageState extends ConsumerState<AgentChatPage> {
     await _chat.setBypass(!info.bypass);
   }
 
-  void _toBottom() {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_scroll.hasClients) _scroll.jumpTo(_scroll.position.maxScrollExtent);
-    });
+  Future<void> _rename(AgentSessionInfo info) async {
+    final l10n = context.l10n;
+    final next = await showTextPrompt(
+      context,
+      title: l10n.commonRename,
+      initial: info.title ?? '',
+      maxLength: 200,
+    );
+    if (next == null || next == (info.title ?? '')) return;
+    await _chat.rename(next);
+  }
+
+  Future<void> _startCall(AgentSessionInfo info) async {
+    await _voice.cancel();
+    _readAloud.stop();
+    if (!mounted) return;
+    final container = ProviderScope.containerOf(context, listen: false);
+    final title = (info.title?.trim().isNotEmpty ?? false) ? info.title!.trim() : info.agentName;
+    await openVoiceCall(context, title: title, conversation: AgentCallConversation(container, _key));
   }
 
   @override
@@ -71,7 +368,8 @@ class _AgentChatPageState extends ConsumerState<AgentChatPage> {
     final state = ref.watch(agentChatProvider(_key));
     final computer = ref.watch(remoteAgentsProvider.select((m) => m[widget.computer]));
     final info = state.info;
-    ref.listen(agentChatProvider(_key).select((s) => s.items.length), (_, _) => _toBottom());
+    // Follow new items and streaming updates only while pinned to the bottom.
+    ref.listen(agentChatProvider(_key).select((s) => s.items), (_, _) => _scheduleToBottom());
     ref.listen(agentChatProvider(_key).select((s) => s.error), (_, error) {
       if (error == null || !context.mounted) return;
       showBriefNotice(context, switch (error) {
@@ -79,43 +377,96 @@ class _AgentChatPageState extends ConsumerState<AgentChatPage> {
         'closed' => l10n.agentsOffline,
         'bypass_unsupported' => l10n.agentsErrBypass,
         'bad_env' => l10n.agentsEnvBadName,
+        'file_too_large' => l10n.agentsFileTooLarge,
         _ => l10n.agentsSendFailed(error),
       });
     });
     final agent = info?.agentName ?? '';
     final kind = computer?.agents.where((a) => a.id == info?.agent).firstOrNull;
-    final v2 = ref.read(remoteAgentsProvider.notifier).hasV2(widget.computer);
+    final agents = ref.read(remoteAgentsProvider.notifier);
+    final v2 = agents.hasV2(widget.computer);
+    final canConfig = agents.hasConfig(widget.computer);
+    final showConfig =
+        info != null &&
+        info.status != 'closed' &&
+        (canConfig || info.modes.length > 1 || (v2 && kind?.bypass != null));
+    final modelLabel = canConfig
+        ? (info?.currentModelName ?? l10n.viewModelSelect)
+        : (info?.effectiveModes.where((m) => m.value == info.currentModeId).firstOrNull?.name ?? l10n.agentsMode);
+    final effortLabelText = canConfig && info?.currentEffort != null
+        ? agentEffortLabel(context, info!.currentEffort!, info.currentEffortName)
+        : null;
+    final wideBar = MediaQuery.sizeOf(context).width >= 440;
+    final dsh = DshColors.of(context);
+    void openConfig() => unawaited(showAgentConfigSheet(context, chatKey: _key));
     return Scaffold(
       backgroundColor: theme.colorScheme.surface,
       appBar: AppBar(
-        title: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(info?.title ?? agent, maxLines: 1, overflow: TextOverflow.ellipsis),
-            if (info != null)
-              Text(
-                '$agent · ${computer?.name ?? ''} · ${info.folder} · ${agentStatusText(l10n, info)}',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.bodySmall,
-              ),
-          ],
-        ),
-        actions: [
-          if (info != null && info.modes.length > 1)
-            PopupMenuButton<String>(
-              tooltip: l10n.agentsMode,
-              icon: const Icon(AppIcons.plan),
-              onSelected: (m) => unawaited(_chat.setMode(m)),
-              itemBuilder: (_) => [
-                for (final m in info.modes)
-                  CheckedPopupMenuItem(value: m.id, checked: m.id == info.mode, child: Text(m.name)),
+        centerTitle: false,
+        leadingWidth: 44,
+        titleSpacing: 0,
+        title: InkWell(
+          onTap: info != null && state.attached ? () => unawaited(_rename(info)) : null,
+          borderRadius: AppShape.radiusSm,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 4),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  info?.title ?? agent,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.titleSmall?.copyWith(fontSize: 15, height: 1.3),
+                ),
+                if (info != null)
+                  Text(
+                    '$agent · ${computer?.name ?? ''} · ${info.folder} · ${agentStatusText(l10n, info)}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      fontSize: 11,
+                      height: 1.25,
+                      color: dsh.textTertiary,
+                    ),
+                  ),
               ],
             ),
+          ),
+        ),
+        actions: [
+          if (showConfig)
+            AgentModelChip(
+              label: modelLabel,
+              effort: wideBar ? effortLabelText : null,
+              loading: state.refreshingConfig,
+              maxWidth: wideBar ? 152 : 104,
+              onTap: openConfig,
+            ),
+          if (info != null && state.attached)
+            IconButton(
+              key: const ValueKey('agent-voice-call'),
+              tooltip: l10n.speechCallTile,
+              icon: const Icon(AppIcons.call, size: 21),
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints.tightFor(width: 38, height: 40),
+              onPressed: () => unawaited(_startCall(info)),
+            ),
           PopupMenuButton<String>(
-            icon: const Icon(AppIcons.more),
+            icon: const Icon(AppIcons.more, size: 21),
+            padding: EdgeInsets.zero,
+            style: IconButton.styleFrom(
+              minimumSize: const Size(38, 40),
+              fixedSize: const Size(38, 40),
+              padding: EdgeInsets.zero,
+            ),
             onSelected: (v) async {
               switch (v) {
+                case 'config' when info != null:
+                  await showAgentConfigSheet(context, chatKey: _key);
+                case 'rename' when info != null:
+                  await _rename(info);
                 case 'bypass' when info != null:
                   await _toggleBypass(info);
                 case 'env' when info != null:
@@ -124,12 +475,46 @@ class _AgentChatPageState extends ConsumerState<AgentChatPage> {
                   if (await _chat.close() && context.mounted) Navigator.of(context).pop();
               }
             },
-            itemBuilder: (_) => [
-              if (v2 && info != null && kind?.bypass != null)
-                CheckedPopupMenuItem(value: 'bypass', checked: info.bypass, child: Text(l10n.agentsBypass)),
-              if (v2 && info != null) PopupMenuItem(value: 'env', child: Text(l10n.agentsEnv)),
-              PopupMenuItem(value: 'end', child: Text(l10n.agentsEndSession)),
-            ],
+            itemBuilder: (_) {
+              final dsh = DshColors.of(context);
+              final onSurface = theme.colorScheme.onSurfaceVariant;
+              return [
+                if (showConfig)
+                  PopupMenuItem(
+                    value: 'config',
+                    child: _MenuRow(icon: AppIcons.plan, iconColor: onSurface, label: l10n.agentsConfigTitle),
+                  ),
+                if (info != null && state.attached)
+                  PopupMenuItem(
+                    value: 'rename',
+                    child: _MenuRow(icon: AppIcons.rename, iconColor: onSurface, label: l10n.commonRename),
+                  ),
+                if (v2 && info != null && kind?.bypass != null)
+                  PopupMenuItem(
+                    value: 'bypass',
+                    child: _MenuRow(
+                      icon: AppIcons.approval,
+                      iconColor: info.bypass ? dsh.warning : onSurface,
+                      label: l10n.agentsBypass,
+                      trailing: info.bypass ? Icon(AppIcons.selected, size: 18, color: dsh.warning) : null,
+                    ),
+                  ),
+                if (v2 && info != null)
+                  PopupMenuItem(
+                    value: 'env',
+                    child: _MenuRow(icon: AppIcons.terminal, iconColor: onSurface, label: l10n.agentsEnv),
+                  ),
+                PopupMenuItem(
+                  value: 'end',
+                  child: _MenuRow(
+                    icon: AppIcons.close,
+                    iconColor: dsh.danger,
+                    label: l10n.agentsEndSession,
+                    labelColor: dsh.danger,
+                  ),
+                ),
+              ];
+            },
           ),
         ],
       ),
@@ -137,32 +522,77 @@ class _AgentChatPageState extends ConsumerState<AgentChatPage> {
         child: Column(
           children: [
             if (!state.attached && !state.loading) PhoneNote(tone: NoteTone.warn, text: l10n.agentsOffline),
-            // Said where it can't be cut off (the subtitle is): the agent no longer asks.
-            if (info != null && info.bypass) PhoneNote(tone: NoteTone.warn, text: l10n.agentsBypassOnNote(agent)),
+            if (info != null && info.bypass)
+              _BypassBanner(
+                text: l10n.agentsBypassOnNote(agent),
+                onTurnOff: state.attached ? () => unawaited(_toggleBypass(info)) : null,
+              ),
             Expanded(
               child: state.loading && state.items.isEmpty
                   ? const Center(child: CircularProgressIndicator())
-                  : ListView.builder(
-                      controller: _scroll,
-                      padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-                      itemCount: state.items.length,
-                      itemBuilder: (context, i) {
-                        final item = state.items[i];
-                        return Padding(
-                          key: ValueKey(item.key),
-                          padding: const EdgeInsets.only(bottom: 12),
-                          child: _AgentItemView(item: item, agent: agent, onAnswer: _chat.answer),
-                        );
-                      },
+                  : Stack(
+                      children: [
+                        NotificationListener<ScrollNotification>(
+                          onNotification: _onScrollNotification,
+                          child: ListView.builder(
+                            controller: _scroll,
+                            padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+                            itemCount: state.items.length,
+                            itemBuilder: (context, i) {
+                              final item = state.items[i];
+                              return Padding(
+                                key: ValueKey(item.key),
+                                padding: const EdgeInsets.only(bottom: 12),
+                                child: _AgentItemView(
+                                  item: item,
+                                  agent: agent,
+                                  readKey: '$_readPrefix${item.key}',
+                                  sentImages: item is AgentUserItem ? state.sentImages[item.seq] : null,
+                                  onAnswer: _chat.answer,
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+                        Positioned(
+                          right: 16,
+                          bottom: 12,
+                          child: _AgentJumpToBottom(
+                            visible: _showJump,
+                            hasNew: _hasNew,
+                            onTap: _jumpToBottom,
+                          ),
+                        ),
+                      ],
                     ),
             ),
-            _Composer(
-              controller: _input,
-              hint: l10n.agentsComposerHint(agent),
-              busy: state.busy,
-              enabled: state.attached,
-              onSend: () => unawaited(_send()),
-              onStop: () => unawaited(_chat.cancel()),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+              child: Composer(
+                controller: _input,
+                focusNode: _focus,
+                connected: state.attached,
+                running: state.busy,
+                busy: _sending,
+                placeholder: l10n.agentsComposerHint(agent),
+                onSend: () => unawaited(_send()),
+                onStop: () => unawaited(_chat.cancel()),
+                voice: _voice,
+                hasAttachments: _drafts.isNotEmpty,
+                onContentInserted: state.attached ? _pasteContent : null,
+                leading: AttachButton(onPressed: state.attached && !_sending ? _attach : null),
+                keyboardInset: MediaQuery.viewInsetsOf(context).bottom,
+                footer: showConfig
+                    ? AgentComposerModelPill(
+                        label: modelLabel,
+                        effort: effortLabelText,
+                        loading: state.refreshingConfig,
+                        onTap: openConfig,
+                      )
+                    : null,
+                tray: _drafts.isEmpty ? null : ComposerTray(items: _drafts, onRemove: _removeDraft),
+                maxLines: Composer.linesFor(context),
+              ),
             ),
           ],
         ),
@@ -171,61 +601,177 @@ class _AgentChatPageState extends ConsumerState<AgentChatPage> {
   }
 }
 
-class _Composer extends StatelessWidget {
-  const _Composer({
-    required this.controller,
-    required this.hint,
-    required this.busy,
-    required this.enabled,
-    required this.onSend,
-    required this.onStop,
-  });
+class _AgentJumpToBottom extends StatelessWidget {
+  const _AgentJumpToBottom({required this.visible, required this.hasNew, required this.onTap});
 
-  final TextEditingController controller;
-  final String hint;
-  final bool busy;
-  final bool enabled;
-  final VoidCallback onSend;
-  final VoidCallback onStop;
+  final ValueListenable<bool> visible;
+  final ValueListenable<bool> hasNew;
+  final VoidCallback onTap;
+
+  static const _size = 44.0;
 
   @override
   Widget build(BuildContext context) {
     final l10n = context.l10n;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.end,
-        children: [
-          Expanded(
-            child: TextField(
-              controller: controller,
-              enabled: enabled,
-              minLines: 1,
-              maxLines: 6,
-              textInputAction: TextInputAction.newline,
-              decoration: InputDecoration(hintText: hint, border: const OutlineInputBorder()),
+    final colors = Theme.of(context).colorScheme;
+    final quick = AppMotion.of(context, AppMotion.quick);
+    final fluid = AppMotion.fluid(context);
+
+    final circle = Tooltip(
+      message: l10n.agentsScrollToBottom,
+      child: SizedBox.square(
+        key: const ValueKey('agent-jump-to-bottom'),
+        dimension: _size,
+        child: Stack(
+          clipBehavior: Clip.none,
+          children: [
+            Positioned.fill(
+              child: GlassSurface(
+                tier: GlassTier.chrome,
+                blur: false,
+                circle: true,
+                onTap: onTap,
+                child: Center(child: Icon(AppIcons.scrollToBottom, size: 22, color: colors.onSurface)),
+              ),
             ),
+            Positioned(
+              top: 2,
+              right: 2,
+              child: ValueListenableBuilder<bool>(
+                valueListenable: hasNew,
+                builder: (context, fresh, _) => AnimatedScale(
+                  scale: fresh ? 1 : 0,
+                  duration: fluid && fresh ? AppMotion.popCurve.duration : quick,
+                  curve: fluid && fresh ? AppMotion.popCurve : AppMotion.std,
+                  child: Container(
+                    width: 9,
+                    height: 9,
+                    decoration: BoxDecoration(
+                      color: colors.primary,
+                      shape: BoxShape.circle,
+                      border: Border.all(color: colors.surface, width: 1.5),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    return ValueListenableBuilder<bool>(
+      valueListenable: visible,
+      builder: (context, show, child) => IgnorePointer(
+        ignoring: !show,
+        child: AnimatedSlide(
+          offset: show ? Offset.zero : const Offset(0, 0.35),
+          duration: quick,
+          curve: AppMotion.std,
+          child: AnimatedOpacity(
+            opacity: show ? 1 : 0,
+            duration: quick,
+            child: child,
           ),
-          const SizedBox(width: 8),
-          if (busy)
-            IconButton.filledTonal(
-              tooltip: l10n.commonStop,
-              icon: const Icon(AppIcons.stopGenerating),
-              onPressed: onStop,
-            )
-          else
-            IconButton.filled(tooltip: l10n.commonSend, icon: const Icon(AppIcons.send), onPressed: enabled ? onSend : null),
-        ],
+        ),
+      ),
+      child: circle,
+    );
+  }
+}
+
+class _MenuRow extends StatelessWidget {
+  const _MenuRow({required this.icon, required this.iconColor, required this.label, this.labelColor, this.trailing});
+
+  final IconData icon;
+  final Color iconColor;
+  final String label;
+  final Color? labelColor;
+  final Widget? trailing;
+
+  @override
+  Widget build(BuildContext context) => Row(
+    children: [
+      Icon(icon, size: 18, color: iconColor),
+      const SizedBox(width: 12),
+      Expanded(
+        child: Text(
+          label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: labelColor == null ? null : TextStyle(color: labelColor),
+        ),
+      ),
+      if (trailing case final trailing?) ...[const SizedBox(width: 8), trailing],
+    ],
+  );
+}
+
+class _BypassBanner extends StatelessWidget {
+  const _BypassBanner({required this.text, this.onTurnOff});
+
+  final String text;
+  final VoidCallback? onTurnOff;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = context.l10n;
+    final theme = Theme.of(context);
+    final colors = DshColors.of(context);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+      child: DecoratedBox(
+        decoration: ShapeDecoration(
+          color: colors.warningContainer,
+          shape: const RoundedSuperellipseBorder(borderRadius: AppShape.radiusMd),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 4, 6, 4),
+          child: Row(
+            children: [
+              Icon(AppIcons.warning, size: 16, color: colors.onWarningContainer),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  text,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.labelMedium?.copyWith(color: colors.onWarningContainer),
+                ),
+              ),
+              if (onTurnOff != null)
+                TextButton(
+                  onPressed: onTurnOff,
+                  style: TextButton.styleFrom(
+                    foregroundColor: colors.onWarningContainer,
+                    visualDensity: VisualDensity.compact,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                    minimumSize: const Size(0, 30),
+                  ),
+                  child: Text(l10n.commonClose),
+                ),
+            ],
+          ),
+        ),
       ),
     );
   }
 }
 
 class _AgentItemView extends StatelessWidget {
-  const _AgentItemView({required this.item, required this.agent, required this.onAnswer});
+  const _AgentItemView({
+    required this.item,
+    required this.agent,
+    required this.readKey,
+    this.sentImages,
+    required this.onAnswer,
+  });
 
   final AgentItem item;
   final String agent;
+  final String readKey;
+  final List<DraftAttachment>? sentImages;
   final Future<bool> Function(String requestId, String? optionId) onAnswer;
 
   @override
@@ -234,15 +780,34 @@ class _AgentItemView extends StatelessWidget {
     final theme = Theme.of(context);
     final colors = DshColors.of(context);
     return switch (item) {
-      AgentUserItem(:final text) => Align(
+      AgentUserItem(:final text, :final images, :final files) => Align(
         alignment: Alignment.centerRight,
-        child: UserBubble(text: text),
+        child: UserBubble(
+          text: text,
+          attachments: images == 0 && files.isEmpty && (sentImages?.isEmpty ?? true)
+              ? null
+              : _UserAttachmentViews(images: images, files: files, sentImages: sentImages),
+        ),
       ),
       AgentTextItem(:final text, :final thought, :final streaming) when thought => _Thought(
         text: text,
         streaming: streaming,
       ),
-      AgentTextItem(:final text, :final streaming) => MarkdownBody(text: text, streaming: streaming),
+      AgentTextItem(:final text, :final streaming) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          MarkdownBody(text: text, streaming: streaming),
+          if (!streaming && text.trim().isNotEmpty)
+            Consumer(
+              builder: (context, ref, _) => ReplyActionRow(
+                text: () => text,
+                onReadAloud: () => readAloudReply(context, readKey, text),
+                reading: ref.watch(readAloudProvider.select((s) => s.phaseOf(readKey))),
+              ),
+            ),
+        ],
+      ),
       AgentToolItem() => _Tool(item as AgentToolItem),
       AgentPlanItem(:final entries) => _Card(
         title: l10n.agentsPlan,
@@ -322,6 +887,63 @@ class _AgentItemView extends StatelessWidget {
   }
 }
 
+class _UserAttachmentViews extends StatelessWidget {
+  const _UserAttachmentViews({required this.images, required this.files, this.sentImages});
+
+  final int images;
+  final List<String> files;
+  final List<DraftAttachment>? sentImages;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = context.l10n;
+    final theme = Theme.of(context);
+    final colors = DshColors.of(context);
+    final previews = sentImages ?? const <DraftAttachment>[];
+    final children = <Widget>[
+      if (previews.isNotEmpty) SentAttachments.pending(previews),
+      if (previews.isEmpty && images > 0)
+        DecoratedBox(
+          decoration: ShapeDecoration(
+            color: colors.codeWellBg,
+            shape: RoundedSuperellipseBorder(
+              borderRadius: AppShape.radiusSm,
+              side: BorderSide(color: colors.codeWellBorder),
+            ),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(AppIcons.gallery, size: 15, color: colors.textTertiary),
+                const SizedBox(width: 6),
+                Text(l10n.agentsImagesAttached(images), style: theme.textTheme.labelMedium),
+              ],
+            ),
+          ),
+        ),
+      if (files.isNotEmpty)
+        Wrap(
+          alignment: WrapAlignment.end,
+          spacing: 4,
+          runSpacing: 4,
+          children: [for (final name in files) FileCard(name: name, bytes: null)],
+        ),
+    ];
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.end,
+      children: [
+        for (var i = 0; i < children.length; i++) ...[
+          if (i > 0) const SizedBox(height: 4),
+          children[i],
+        ],
+      ],
+    );
+  }
+}
+
 class _Thought extends StatelessWidget {
   const _Thought({required this.text, required this.streaming});
 
@@ -398,7 +1020,7 @@ class _Tool extends StatelessWidget {
                   children: [
                     Text(path, style: theme.textTheme.bodySmall?.copyWith(fontFamily: 'JetBrainsMono')),
                     const SizedBox(height: 4),
-                    DiffView(lines: computeLineDiff(oldText ?? '', newText), maxHeight: 320),
+                    _CachedDiffView(oldText: oldText ?? '', newText: newText),
                   ],
                 ),
                 AgentToolText(:final text) => SelectableText(
@@ -412,6 +1034,32 @@ class _Tool extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Computes the line diff only when the inputs change instead of on every rebuild.
+class _CachedDiffView extends StatefulWidget {
+  const _CachedDiffView({required this.oldText, required this.newText});
+
+  final String oldText;
+  final String newText;
+
+  @override
+  State<_CachedDiffView> createState() => _CachedDiffViewState();
+}
+
+class _CachedDiffViewState extends State<_CachedDiffView> {
+  late List<DiffLine> _lines = computeLineDiff(widget.oldText, widget.newText);
+
+  @override
+  void didUpdateWidget(covariant _CachedDiffView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.oldText != widget.oldText || oldWidget.newText != widget.newText) {
+      _lines = computeLineDiff(widget.oldText, widget.newText);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => DiffView(lines: _lines, maxHeight: 320);
 }
 
 class _Card extends StatelessWidget {

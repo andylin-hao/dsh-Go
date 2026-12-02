@@ -15,6 +15,7 @@ import '../../runtime/runtime_bridge.dart';
 import '../../runtime/runtime_state.dart';
 import '../../share_code/guest_fs.dart';
 import '../../state/android_features.dart';
+import '../../state/app_mode_state.dart';
 import '../../state/engine_control.dart';
 import '../../state/hosts_state.dart';
 import '../../state/notify_state.dart';
@@ -22,6 +23,8 @@ import '../../state/ohos_linux_state.dart';
 import '../../state/onboarding_state.dart';
 import '../../state/settings_state.dart';
 import '../../ui_config/ui_skill.dart';
+import '../../usage/usage_stats.dart';
+import '../common/usage_privacy_notice.dart';
 import '../onboarding/onboarding_flow.dart';
 import '../onboarding/setup_progress.dart';
 import '../remote/remote_screen.dart';
@@ -109,6 +112,12 @@ class _RootGateState extends ConsumerState<RootGate> {
   bool _launchReady = false;
   OnboardingStep? _step;
   bool _autoStartDone = false;
+  void Function(UsageOutcome, {UsageOperation? actual})? _setupUsage;
+
+  void _observeSetup(UsageOperation kind) {
+    _setupUsage?.call(UsageOutcome.unknown);
+    _setupUsage = ref.read(usageStatsProvider.notifier).beginOperation(kind);
+  }
 
   /// The setup step asks 本机 or 远程主机 first ([runtimeStepAsks]).
   bool _chooseRuntime = false;
@@ -127,6 +136,10 @@ class _RootGateState extends ConsumerState<RootGate> {
 
   void _goTo(OnboardingStep? step) {
     if (!mounted) return;
+    if (step == null) {
+      _setupUsage?.call(UsageOutcome.ready);
+      _setupUsage = null;
+    }
     setState(() => _step = step);
   }
 
@@ -171,10 +184,12 @@ class _RootGateState extends ConsumerState<RootGate> {
 
   /// 「本机」: unpack in the background, set up meanwhile.
   void _chooseLocal() {
+    _observeSetup(UsageOperation.onboardingLocal);
     _beside = true;
     unawaited(_prefs.setSetupStep(SetupStep.appearance));
     _startUnpack();
     _goTo(OnboardingStep.appearance);
+    unawaited(showUsagePrivacyNotice(context, platform: ref.read(operatingSystemProvider)));
   }
 
   void _afterAppearance() {
@@ -221,17 +236,35 @@ class _RootGateState extends ConsumerState<RootGate> {
   Future<void> _useRemote() async {
     if (_pickingRemote) return;
     _pickingRemote = true;
+    _observeSetup(UsageOperation.onboardingRemote);
     try {
       await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const RemoteScreen()));
     } finally {
       _pickingRemote = false;
     }
-    if (!mounted || ref.read(activeHostProvider).isLocal) return;
+    if (!mounted || ref.read(activeHostProvider).isLocal) {
+      _setupUsage?.call(UsageOutcome.cancelled);
+      _setupUsage = null;
+      return;
+    }
     if (_beside) _leaveBeside();
     await ref.read(onboardingPrefsProvider.notifier).setLocalDeclined(true);
     // What installing does on the other path: Android 13 asks about
     // notifications once the channels exist, before the first reply lands.
     unawaited(ref.read(notifyChannelProvider).status().then<void>((_) {}, onError: (_) {}));
+    _autoStartDone = true;
+    _goTo(null);
+  }
+
+  /// 「和角色聊天」: 酒馆 talks to the model itself, so it needs neither the
+  /// runtime nor a key before the first message (it asks then). The app runs
+  /// without the runtime, as on a remote host, until 工作 installs it; every
+  /// launch opens in 酒馆 until the person picks another mode.
+  void _chooseTavern() {
+    _observeSetup(UsageOperation.onboardingTavern);
+    if (_beside) _leaveBeside();
+    unawaited(ref.read(appModeProvider.notifier).setStartup(AppMode.tavern));
+    unawaited(_prefs.setLocalDeclined(true));
     _autoStartDone = true;
     _goTo(null);
   }
@@ -355,6 +388,7 @@ class _RootGateState extends ConsumerState<RootGate> {
           chooseRuntime: _chooseRuntime,
           beside: _beside,
           onLocal: _chooseRuntime ? _chooseLocal : null,
+          onTavern: _chooseRuntime ? _chooseTavern : null,
           onAppearanceDone: _afterAppearance,
           onAccessDone: _afterAccess,
           onFinished: _afterFinishing,
@@ -377,14 +411,13 @@ class _RootGateState extends ConsumerState<RootGate> {
       }
     }
     if (child is! _Splash && !_launchReady) {
-      // 启动画面: the first page is up. A warm start's launch screen goes now; a cold start of
-      // this phone's engine finishes its motion first (or goes when the engine is up).
+      // 启动画面: the first page is up. The launch screen goes once its motion has played its round.
       _launchReady = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         StartupTrace.mark('first page');
         final launch = LaunchController.active.value;
         if (launch == null) return StartupTrace.finished();
-        launch.ready(waitsForEngine: ref.read(activeHostProvider).isLocal);
+        launch.ready();
       });
     }
     return AnimatedSwitcher(

@@ -1,13 +1,14 @@
 // First run's welcome page, over 「开始」: the switch for anonymous usage
 // statistics (lib/usage/usage_stats.dart), on, and what it leaves out. Every
-// fresh install sees it, on this phone or a remote host; seeing it is what
-// lets the app start counting.
+// fresh install sees it, on this phone or a remote host; seeing it records
+// that the person was told — counting is on from the start.
 
 import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../state/android_features.dart';
 import '../../usage/usage_stats.dart';
@@ -65,7 +66,7 @@ class _UsageNoticeRowState extends ConsumerState<UsageNoticeRow> {
                     ),
                     const SizedBox(height: 1),
                     Text(
-                      l10n.usageNoticeBody,
+                      ref.watch(operatingSystemProvider) == 'android' ? l10n.usageV4Welcome : l10n.usageNoticeBody,
                       style: theme.textTheme.bodySmall?.copyWith(color: DshColors.of(context).textTertiary),
                     ),
                   ],
@@ -74,7 +75,11 @@ class _UsageNoticeRowState extends ConsumerState<UsageNoticeRow> {
               const SizedBox(width: 12),
               SwitchTheme(
                 data: SwitchTheme.of(context).copyWith(materialTapTargetSize: MaterialTapTargetSize.shrinkWrap),
-                child: Switch.adaptive(key: const ValueKey('usage-notice-switch'), value: enabled, onChanged: _set),
+                child: Switch.adaptive(
+                  key: const ValueKey('usage-notice-switch'),
+                  value: enabled,
+                  onChanged: feelToggle(_set),
+                ),
               ),
             ],
           ),

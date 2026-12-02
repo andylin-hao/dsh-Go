@@ -49,6 +49,8 @@ interface SystemApi {
     fun notify(title: String, text: String): SysResult
     fun clipboardSet(text: String): SysResult
     fun clipboardGet(): SysResult
+    fun calendarList(start: LocalDate, until: LocalDate, zone: ZoneId): SysResult =
+        SysResult(false, "CALENDAR_UNAVAILABLE")
 }
 
 /** PM adapter data. No package-name heuristic can identify every platform/OEM resolver. */
@@ -325,7 +327,7 @@ sealed interface Either<out L, out R> {
 }
 
 /** Lenient typed access to tool arguments (models send "7" for 7 and 7.0 for 7). */
-class Args(private val map: Map<String, Any?>) {
+class Args(internal val map: Map<String, Any?>) {
     fun has(key: String) = map[key] != null
     /** Presence differs from the existing non-null has(): explicit null must not request AUTO. */
     fun provided(key: String) = map.containsKey(key)

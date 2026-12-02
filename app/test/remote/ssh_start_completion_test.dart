@@ -130,7 +130,7 @@ class _Client extends SSHClient {
 
   @override
   Future<SSHSession> execute(String command, {SSHPtyConfig? pty, SSHX11Config? x11, Map<String, String>? environment}) {
-    expect(pty, isNull);
+    if (pty != null) throw StateError('unexpected pty');
     final execution = _Execution(command);
     executions.add(execution);
     if (!holdExecute) execution.pending.complete(execution.channel.session);
@@ -511,6 +511,31 @@ void main() {
       expect(result.value?.stdout, out);
       expect(result.value?.stderr, err);
       expect(result.value?.exitCode, 7);
+    });
+  });
+
+  testWidgets('runBootstrap falls back to bash when login sh dies before reaching the script', (tester) async {
+    await _using(tester, (h) async {
+      final result = _Outcome<RemoteExecResult>(
+        h.transport.runBootstrap('printf "DSHAPP nodsh\\n"; exit 127', timeout: const Duration(seconds: 5)),
+      );
+      await tester.pump();
+      expect(h.client.executions, hasLength(1));
+      expect(h.execution.command, startsWith("sh -lc '"));
+      // Simulate dash failing in /etc/profile.d before our trap/script runs (no frame, no DSHAPP).
+      h.execution.channel.text('sh: 1: /etc/profile.d/foo.sh: Syntax error: "(" unexpected\n', stderr: true);
+      h.execution.channel.finish(2);
+      await tester.pump();
+      await tester.pump();
+      expect(h.client.executions, hasLength(2));
+      expect(h.client.executions[1].command, contains('exec bash -lc'));
+      h.client.executions[1].channel.text('DSHAPP nodsh\n');
+      h.client.executions[1].frames(status: 127);
+      await tester.pump();
+      await tester.pump();
+      expect(result.settled, isTrue);
+      expect(result.value?.exitCode, 127);
+      expect(result.value?.stdout, contains('DSHAPP nodsh'));
     });
   });
 }

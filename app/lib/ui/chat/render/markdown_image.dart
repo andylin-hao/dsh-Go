@@ -18,6 +18,7 @@ import '../../../state/artifact_files.dart';
 import '../../../state/artifacts.dart';
 import '../../../state/chat_state.dart';
 import '../../../state/emoji_state.dart';
+import '../../../state/image_snapshots.dart';
 import '../../../state/sessions_state.dart';
 import '../../../media/gallery.dart' show imageProviderBytes;
 import '../../theme/app_icons.dart';
@@ -79,8 +80,6 @@ class UnsupportedImageSource extends ImageSource {
   const UnsupportedImageSource();
 }
 
-final _drive = RegExp(r'^[A-Za-z]:[\\/]');
-
 /// Classifies a Markdown image destination.
 ImageSource imageSourceOf(String url) {
   var target = url.trim();
@@ -92,22 +91,9 @@ ImageSource imageSourceOf(String url) {
     return WebImageSource(target);
   }
   if (lower.startsWith('data:')) return DataImageSource(target);
-  if (!_drive.hasMatch(target)) {
-    final path = resolveWorkspaceLink(target);
-    return path == null ? const UnsupportedImageSource() : WorkspaceImageSource(path);
-  }
-  // Keep remote Windows paths as paths rather than parsing their drive as a URI scheme.
-  final hash = target.indexOf('#');
-  if (hash > 0) target = target.substring(0, hash);
-  try {
-    target = Uri.decodeFull(target);
-  } on ArgumentError {
-    // Keep it as written.
-  } on FormatException {
-    return const UnsupportedImageSource();
-  }
-  if (target.isEmpty) return const UnsupportedImageSource();
-  return WorkspaceImageSource(target);
+  // Windows drive paths included: the same rules as links and artifact cards.
+  final path = resolveWorkspaceLink(url);
+  return path == null ? const UnsupportedImageSource() : WorkspaceImageSource(path);
 }
 
 /// [path] (a workspace image as written) as the path to read.
@@ -143,19 +129,22 @@ String imageDisplayName(String url) {
 /// outside the chat list (a previewed `.md` file; tests). Without one, the
 /// conversation open in the chat ([currentSessionProvider]) is used.
 class MarkdownImageScope extends InheritedWidget {
-  const MarkdownImageScope({super.key, required this.sessionId, this.baseDir, required super.child});
+  const MarkdownImageScope({super.key, required this.sessionId, this.baseDir, this.turn, required super.child});
 
   final String sessionId;
 
   /// Where relative paths start; null: the session's working directory.
   final String? baseDir;
 
+  /// Null outside a chat turn: standalone file previews remain live.
+  final int? turn;
+
   static MarkdownImageScope? maybeOf(BuildContext context) =>
       context.dependOnInheritedWidgetOfExactType<MarkdownImageScope>();
 
   @override
   bool updateShouldNotify(MarkdownImageScope oldWidget) =>
-      sessionId != oldWidget.sessionId || baseDir != oldWidget.baseDir;
+      sessionId != oldWidget.sessionId || baseDir != oldWidget.baseDir || turn != oldWidget.turn;
 }
 
 /// A single rendered Markdown body, never the entire chat or another reply.
@@ -222,20 +211,26 @@ class ImageTooLarge implements Exception {
 /// Host's file downloaded once into the artifact cache (refetched only when
 /// the Host reports a new version).
 class ArtifactImageReader implements WorkspaceImageReader {
-  const ArtifactImageReader(this.files);
+  const ArtifactImageReader(this.files, {this.turn});
 
   final ArtifactFiles files;
+  final int? turn;
 
   @override
   Future<LoadedImage> read(String sessionId, String path) async {
-    final connection = files.connection;
-    if (connection == null) throw const ArtifactError('offline');
+    if (files.connection == null) throw const ArtifactError('offline');
     if (!files.canFetch) throw const ArtifactError('unsupported');
-    if (!connection.isLocal) {
-      final stat = await connection.client.statFile(sessionId, path);
-      if ((stat.bytes ?? 0) > maxMarkdownImageBytes) throw const ImageTooLarge();
-    }
-    final file = await files.materialize(sessionId, Artifact(path: path, origin: ArtifactOrigin.linked, turn: 0));
+    // materialize checks the size against the Host's current version itself.
+    final file = await files
+        .materialize(
+          sessionId,
+          Artifact(path: path, origin: ArtifactOrigin.linked, turn: turn ?? 0, snapshotImage: turn != null),
+          maxBytes: maxMarkdownImageBytes,
+        )
+        .onError<ArtifactError>(
+          (_, _) => throw const ImageTooLarge(),
+          test: (error) => error.code == 'workspace-file/too-large',
+        );
     if (isSvgUrl(path)) return SvgImageBytes(await file.readAsBytes());
     return RasterImage(FileImage(file));
   }
@@ -330,8 +325,8 @@ final engineImageReaderProvider = Provider<CachedImageReader>(
     EngineImageReader(ref.watch(artifactFilesProvider).connection?.client),
     capacity: 32,
     keeps: (image) => switch (image) {
-      RasterImage(provider: MemoryImage(:final bytes)) || SvgImageBytes(:final bytes) =>
-        bytes.length <= maxHeldEngineImageBytes,
+      RasterImage(provider: MemoryImage(:final bytes)) ||
+      SvgImageBytes(:final bytes) => bytes.length <= maxHeldEngineImageBytes,
       _ => true,
     },
   ),
@@ -342,10 +337,16 @@ final workspaceImageReaderProvider = Provider<CachedImageReader>(
   (ref) => CachedImageReader(ArtifactImageReader(ref.watch(artifactFilesProvider))),
 );
 
+/// A separate decoded-ready cache per turn; immutable files survive its disposal.
+final turnWorkspaceImageReaderProvider = Provider.autoDispose.family<CachedImageReader, int>(
+  (ref, turn) => CachedImageReader(ArtifactImageReader(ref.watch(artifactFilesProvider), turn: turn)),
+);
+
 /// A short sentence for a failed image (shown under its file name).
 String imageErrorText(Object error) {
   final code = switch (error) {
-    ImageTooLarge() => 'too-large',
+    ImageTooLarge() || ImageSnapshotTooLarge() => 'too-large',
+    ImageSnapshotMissing() => 'missing',
     ArtifactError(:final code) => code,
     PlatformException(:final code) => code,
     DshRemoteException(:final code) => code,
@@ -451,6 +452,10 @@ class _MarkdownImageState extends ConsumerState<MarkdownImage> {
   /// Workspace images: the session and the path read.
   String? _sessionId;
   String? _path;
+  int? _turn;
+
+  CachedImageReader get _workspaceReader =>
+      ref.read(_turn == null ? workspaceImageReaderProvider : turnWorkspaceImageReaderProvider(_turn!));
 
   /// An image the connected engine serves itself: read with its cookie.
   String? _engineUrl;
@@ -462,7 +467,7 @@ class _MarkdownImageState extends ConsumerState<MarkdownImage> {
   /// Bumped by a retry, so a failed web image is fetched again.
   int _attempt = 0;
 
-  String get _sizeKey => '${_sessionId ?? ''}\n${_path ?? widget.url}';
+  String get _sizeKey => '${_sessionId ?? ''}\n${_turn ?? ''}\n${_path ?? widget.url}';
 
   @override
   void didChangeDependencies() {
@@ -517,9 +522,11 @@ class _MarkdownImageState extends ConsumerState<MarkdownImage> {
       cwd: baseDir == null && !source.path.startsWith('/') ? _cwdOf(sessionId) : null,
       local: local,
     );
-    if (sessionId == _sessionId && path == _path && (_future != null || _loaded != null)) return;
+    final turn = scope?.turn;
+    if (sessionId == _sessionId && path == _path && turn == _turn && (_future != null || _loaded != null)) return;
     _sessionId = sessionId;
     _path = path;
+    _turn = turn;
     _load();
   }
 
@@ -533,7 +540,7 @@ class _MarkdownImageState extends ConsumerState<MarkdownImage> {
 
   void _load() {
     final engineUrl = _engineUrl;
-    final reader = ref.read(engineUrl != null ? engineImageReaderProvider : workspaceImageReaderProvider);
+    final reader = engineUrl != null ? ref.read(engineImageReaderProvider) : _workspaceReader;
     final sessionId = engineUrl != null ? '' : _sessionId!;
     final path = engineUrl ?? _path!;
     _error = null;
@@ -573,7 +580,7 @@ class _MarkdownImageState extends ConsumerState<MarkdownImage> {
         ref.read(engineImageReaderProvider).forget('', _engineUrl!);
         _load();
       } else if (source is WorkspaceImageSource && _sessionId != null && _path != null) {
-        ref.read(workspaceImageReaderProvider).forget(_sessionId!, _path!);
+        _workspaceReader.forget(_sessionId!, _path!);
         _load();
       } else if (source is WebImageSource) {
         PaintingBinding.instance.imageCache.evict(NetworkImage(source.url));
@@ -587,7 +594,8 @@ class _MarkdownImageState extends ConsumerState<MarkdownImage> {
     final source = _source;
     final sessionId = _sessionId;
     final path = _path;
-    // Workspace files keep their watcher, size gate, share and file actions.
+    // Workspace previews stay live; chat turns keep their immutable read,
+    // including share and file actions.
     // They form their own gallery, separate from web/data images in this body.
     if (source is WorkspaceImageSource && sessionId != null && path != null) {
       final group = image == null
@@ -598,13 +606,29 @@ class _MarkdownImageState extends ConsumerState<MarkdownImage> {
       final initial = group.indexOf(this);
       final artifacts = initial < 0
           ? null
-          : [for (final state in group) Artifact(path: state._path!, origin: ArtifactOrigin.linked, turn: 0)];
-      Navigator.of(context).push(
-        ArtifactPreviewPage.route(
-          sessionId: sessionId,
-          artifact: Artifact(path: path, origin: ArtifactOrigin.linked, turn: 0),
-          gallery: artifacts,
-          initial: initial < 0 ? 0 : initial,
+          : [
+              for (final state in group)
+                Artifact(
+                  path: state._path!,
+                  origin: ArtifactOrigin.linked,
+                  turn: state._turn ?? 0,
+                  snapshotImage: state._turn != null,
+                ),
+            ];
+      unawaited(
+        openPreview(
+          context,
+          ArtifactPreviewPage(
+            sessionId: sessionId,
+            artifact: Artifact(
+              path: path,
+              origin: ArtifactOrigin.linked,
+              turn: _turn ?? 0,
+              snapshotImage: _turn != null,
+            ),
+            gallery: artifacts,
+            initial: initial < 0 ? 0 : initial,
+          ),
         ),
       );
       return;
@@ -614,15 +638,18 @@ class _MarkdownImageState extends ConsumerState<MarkdownImage> {
           .where((state) => state._source is! WorkspaceImageSource || state._engineUrl != null)
           .toList();
       final initial = group.indexOf(this);
-      Navigator.of(context).push(
-        ImageViewerPage.galleryRoute(
-          images: initial < 0
-              ? [ViewerImage(name: imageDisplayName(widget.url), image: image)]
-              : [
-                  for (final state in group)
-                    ViewerImage(name: imageDisplayName(state.widget.url), image: state._galleryImage!),
-                ],
-          initial: initial < 0 ? 0 : initial,
+      unawaited(
+        openPreview(
+          context,
+          ImageViewerPage.gallery(
+            images: initial < 0
+                ? [ViewerImage(name: imageDisplayName(widget.url), image: image)]
+                : [
+                    for (final state in group)
+                      ViewerImage(name: imageDisplayName(state.widget.url), image: state._galleryImage!),
+                  ],
+            initial: initial < 0 ? 0 : initial,
+          ),
         ),
       );
     }
@@ -630,6 +657,7 @@ class _MarkdownImageState extends ConsumerState<MarkdownImage> {
 
   @override
   Widget build(BuildContext context) {
+    if (_turn case final turn?) ref.watch(turnWorkspaceImageReaderProvider(turn));
     // A replaced connection has its own cookie and cache: read through it again.
     ref.listen(artifactFilesProvider.select((files) => files.connection?.client), (_, _) {
       if (_source is! WebImageSource && _source is! WorkspaceImageSource) return;
@@ -686,10 +714,9 @@ class _MarkdownImageState extends ConsumerState<MarkdownImage> {
       if (loaded == null) return placeholder();
       return switch (loaded) {
         RasterImage(:final provider) => _raster(provider, placeholder: placeholder, failed: failed),
-        // The preview page shows bitmaps only.
         SvgImageBytes(:final bytes) => _framed(
           memorySvg(bytes, fit: BoxFit.contain, error: (_) => failed(null)),
-          onTap: null,
+          onTap: () => _openSvg(bytes, name),
         ),
       };
     }
@@ -719,7 +746,10 @@ class _MarkdownImageState extends ConsumerState<MarkdownImage> {
         if (bytes == null) {
           child = failed(null);
         } else if (isSvgUrl(url)) {
-          child = _framed(memorySvg(bytes, fit: BoxFit.contain, error: (_) => failed(null)), onTap: null);
+          child = _framed(
+            memorySvg(bytes, fit: BoxFit.contain, error: (_) => failed(null)),
+            onTap: () => _openSvg(bytes, name),
+          );
         } else {
           child = _raster(MemoryImage(bytes), placeholder: placeholder, failed: failed);
         }
@@ -822,6 +852,48 @@ class _MarkdownImageState extends ConsumerState<MarkdownImage> {
     load: () => imageProviderBytes(provider),
     name: imageDisplayName(widget.url),
   );
+
+  void _openSvg(Uint8List bytes, String name) {
+    Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => _SvgPreviewPage(bytes: bytes, title: name),
+      ),
+    );
+  }
+}
+
+class _SvgPreviewPage extends StatelessWidget {
+  const _SvgPreviewPage({required this.bytes, required this.title});
+
+  final Uint8List bytes;
+  final String title;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Scaffold(
+      backgroundColor: colors.surface,
+      appBar: AppBar(
+        title: Text(title.isEmpty ? 'SVG' : title, maxLines: 1, overflow: TextOverflow.ellipsis),
+        backgroundColor: colors.surface,
+        surfaceTintColor: Colors.transparent,
+      ),
+      body: InteractiveViewer(
+        minScale: 0.5,
+        maxScale: 6.0,
+        child: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: memorySvg(
+            bytes,
+            fit: BoxFit.contain,
+            error: (context) => Text(context.l10n.chatImageDisplayFailed),
+          ),
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 /// Listens to [provider] once to learn its natural size (for [_knownSizes]).

@@ -3,6 +3,7 @@
 
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' show max;
 import 'dart:typed_data';
 
 import 'package:dsh_tavern/dsh_tavern.dart';
@@ -13,6 +14,7 @@ import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 
+import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../tavern/tavern_backgrounds.dart';
 import '../../tavern/tavern_card_sites.dart';
@@ -24,6 +26,7 @@ import '../common/app_sheet.dart';
 import '../settings/settings_widgets.dart';
 import '../theme/app_icons.dart';
 import '../theme/theme.dart';
+import 'tavern_deepseek_import.dart';
 import 'tavern_import_files.dart';
 
 /// The card picture, or — for a card without one — a quiet field in the
@@ -41,7 +44,25 @@ class TavernPortrait extends StatelessWidget {
     final scheme = Theme.of(context).colorScheme;
     final file = path;
     final Widget body = file != null
-        ? Image.file(File(file), fit: BoxFit.cover, errorBuilder: (_, _, _) => _initial(context))
+        ? LayoutBuilder(
+            builder: (context, box) {
+              // Decoded near the size it is drawn at: a card's picture is
+              // often 1–2k pixels, and a whole shelf of them at full size
+              // overflows the image cache. Twice the box's longer side, so a
+              // picture up to 2:1 the other way still covers it unblurred.
+              final sides = [box.maxWidth, box.maxHeight].where((d) => d.isFinite);
+              final side = sides.isEmpty ? double.infinity : sides.reduce(max) * 2;
+              final ImageProvider picture = side.isFinite
+                  ? ResizeImage(
+                      FileImage(File(file)),
+                      width: (side * MediaQuery.devicePixelRatioOf(context)).ceil(),
+                      height: (side * MediaQuery.devicePixelRatioOf(context)).ceil(),
+                      policy: ResizeImagePolicy.fit,
+                    )
+                  : FileImage(File(file));
+              return Image(image: picture, fit: BoxFit.cover, errorBuilder: (_, _, _) => _initial(context));
+            },
+          )
         : _initial(context);
     return ClipRRect(
       borderRadius: BorderRadius.circular(radius),
@@ -52,14 +73,9 @@ class TavernPortrait extends StatelessWidget {
   Widget _initial(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final initial = name.characters.isEmpty ? '?' : name.characters.first;
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [scheme.primaryContainer, scheme.surfaceContainerHighest],
-        ),
-      ),
+    // A flat tint of the theme's accent: the initial says who it is.
+    return ColoredBox(
+      color: scheme.primaryContainer.withValues(alpha: 0.55),
       child: Center(
         child: Text(
           initial,
@@ -101,8 +117,9 @@ Future<bool> deleteTavernCharacters(BuildContext context, WidgetRef ref, List<Ta
 }
 
 /// Deletes [characters] from the tavern first, all of them, then lets their
-/// files go: a slow file never holds a character back.
+/// files go: a slow file never holds a character back. One thud for them all.
 Future<void> _deleteCharacters(WidgetRef ref, List<TavernCharacter> characters) async {
+  Feel.thud();
   final tavern = ref.read(tavernProvider);
   final live2d = ref.read(tavernLive2dRootProvider);
   final chats = <TavernChatSummary>[];
@@ -131,6 +148,7 @@ Future<bool> deleteTavernChat(BuildContext context, WidgetRef ref, String chatId
   final l10n = context.l10n;
   final ok = await _confirmDelete(context, title: l10n.tavernDeleteChatTitle, message: l10n.tavernDeleteChatMessage);
   if (!ok) return false;
+  Feel.thud();
   await ref.read(tavernProvider).deleteChat(chatId);
   await forgetTavernBackground(chatId);
   return true;
@@ -166,6 +184,10 @@ Future<bool> _confirmDelete(
   return ok == true;
 }
 
+/// The one card of a sheet without a title bar: the sheet's 20 gutter at
+/// the sides, as every sheet's cards and title have.
+const kTavernSheetMargin = EdgeInsets.fromLTRB(kSheetGutter, 16, kSheetGutter, 12);
+
 /// A one-row sheet of actions on something the person long-pressed.
 Future<void> showTavernActions(BuildContext context, List<(IconData, String, VoidCallback)> actions) =>
     showAppSheet<void>(
@@ -173,7 +195,7 @@ Future<void> showTavernActions(BuildContext context, List<(IconData, String, Voi
       builder: (sheet) => SafeArea(
         top: false,
         child: SheetGroup(
-          margin: const EdgeInsets.fromLTRB(16, 16, 16, 12),
+          margin: kTavernSheetMargin,
           children: [
             for (final (icon, title, onTap) in actions)
               SettingsTile(
@@ -219,7 +241,7 @@ final tavernHttpClientProvider = Provider<http.Client>((ref) {
   return client;
 });
 
-enum _ImportFrom { file, link, blank }
+enum _ImportFrom { file, link, deepSeek, blank }
 
 /// 导入: from a file, from a link to a card file, or a blank card of your
 /// own. Returns the character so the caller can open it ([blank]: open it
@@ -230,44 +252,62 @@ Future<({TavernCharacter character, bool blank})?> showTavernImport(BuildContext
     context,
     builder: (sheet) => SafeArea(
       top: false,
-      child: SheetGroup(
-        margin: const EdgeInsets.fromLTRB(16, 16, 16, 12),
-        children: [
-          SettingsTile(
-            key: const ValueKey('tavern-import-file'),
-            icon: AppIcons.files,
-            tinted: false,
-            title: l10n.tavernImportFromFile,
-            subtitle: l10n.tavernImportFromFileSubtitle,
-            chevron: false,
-            onTap: () => Navigator.of(sheet).pop(_ImportFrom.file),
-          ),
-          SettingsTile(
-            key: const ValueKey('tavern-import-link'),
-            icon: AppIcons.link,
-            tinted: false,
-            title: l10n.tavernImportFromLink,
-            subtitle: l10n.tavernImportFromLinkSubtitle,
-            chevron: false,
-            onTap: () => Navigator.of(sheet).pop(_ImportFrom.link),
-          ),
-          SettingsTile(
-            key: const ValueKey('tavern-import-blank'),
-            icon: AppIcons.edit,
-            tinted: false,
-            title: l10n.tavernWriteOwn,
-            subtitle: l10n.tavernWriteOwnSubtitle,
-            chevron: false,
-            onTap: () => Navigator.of(sheet).pop(_ImportFrom.blank),
-          ),
-        ],
+      // Four ways in: on a short screen they scroll rather than run off it.
+      child: SingleChildScrollView(
+        child: SheetGroup(
+          margin: kTavernSheetMargin,
+          children: [
+            SettingsTile(
+              key: const ValueKey('tavern-import-file'),
+              icon: AppIcons.files,
+              tinted: false,
+              title: l10n.tavernImportFromFile,
+              subtitle: l10n.tavernImportFromFileSubtitle,
+              chevron: false,
+              onTap: () => Navigator.of(sheet).pop(_ImportFrom.file),
+            ),
+            SettingsTile(
+              key: const ValueKey('tavern-import-link'),
+              icon: AppIcons.link,
+              tinted: false,
+              title: l10n.tavernImportFromLink,
+              subtitle: l10n.tavernImportFromLinkSubtitle,
+              chevron: false,
+              onTap: () => Navigator.of(sheet).pop(_ImportFrom.link),
+            ),
+            SettingsTile(
+              key: const ValueKey('tavern-import-deepseek'),
+              icon: AppIcons.history,
+              tinted: false,
+              title: l10n.tavernImportFromDeepSeek,
+              subtitle: l10n.tavernImportFromDeepSeekSubtitle,
+              chevron: false,
+              onTap: () => Navigator.of(sheet).pop(_ImportFrom.deepSeek),
+            ),
+            SettingsTile(
+              key: const ValueKey('tavern-import-blank'),
+              icon: AppIcons.edit,
+              tinted: false,
+              title: l10n.tavernWriteOwn,
+              subtitle: l10n.tavernWriteOwnSubtitle,
+              chevron: false,
+              onTap: () => Navigator.of(sheet).pop(_ImportFrom.blank),
+            ),
+          ],
+        ),
       ),
     ),
   );
   if (from == null || !context.mounted) return null;
+  // A conversation carried over opens as a chat, not as a card's page.
+  if (from == _ImportFrom.deepSeek) {
+    await takeInDeepSeekExport(context, ref);
+    return null;
+  }
   final character = await switch (from) {
     _ImportFrom.file => importTavernFiles(context, ref),
     _ImportFrom.link => importTavernCardFromLink(context, ref),
+    _ImportFrom.deepSeek => null,
     _ImportFrom.blank => createBlankTavernCharacter(context, ref),
   };
   return character == null ? null : (character: character, blank: from == _ImportFrom.blank);

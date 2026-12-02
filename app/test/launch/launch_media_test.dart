@@ -1,17 +1,19 @@
 // Real GIF decoding through LaunchMedia: the final frame belongs to the round,
 // including its hold time. These fixtures are tiny, synthetic, and asset-free.
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:dsh_app/launch/custom_launch.dart';
 import 'package:dsh_app/launch/launch_media.dart';
 import 'package:dsh_app/launch/launch_motion.dart';
 import 'package:dsh_app/launch/launch_state.dart';
+import 'package:dsh_app/launch/launch_video.dart';
 import 'package:dsh_app/ui/launch/launch_overlay.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'support.dart';
@@ -151,6 +153,119 @@ Future<LaunchController> _show(WidgetTester tester, _ObservedMedia media) async 
 }
 
 void main() {
+  for (final scenario in [
+    'null-before-play',
+    'null-after-play',
+    'error-before-play',
+    'error-after-play',
+    'dispose-before-null',
+    'dispose-before-success',
+  ]) {
+    testWidgets('video preparation $scenario completes or releases its owner', (tester) async {
+      final dir = Directory.systemTemp.createTempSync('dsh-launch-prepare-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final poster = File('${dir.path}/poster.gif')..writeAsBytesSync(_gif([10]));
+      final reply = Completer<Object?>();
+      final calls = <String>[];
+      const channel = MethodChannel('dsh/launch_clip');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call.method);
+        return call.method == 'open' ? await reply.future : null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final media = (await tester.runAsync(
+        () => LaunchClip.open(
+          CustomLaunch(
+            kind: LaunchMediaKind.video,
+            path: '${dir.path}/clip.mp4',
+            poster: poster.path,
+            width: 1,
+            height: 1,
+            durationMs: 1000,
+          ),
+        ),
+      ))!;
+      final disposed = scenario.startsWith('dispose');
+      if (!disposed) addTearDown(media.dispose);
+      Future<void> answer() async {
+        await tester.runAsync(() async {
+          if (scenario.startsWith('error')) {
+            reply.completeError(PlatformException(code: 'open_failed'));
+          } else {
+            reply.complete(scenario.endsWith('success') ? {'texture': 42, 'rotation': 0} : null);
+          }
+          await Future<void>.delayed(Duration.zero);
+        });
+        await tester.pump();
+      }
+
+      if (scenario.endsWith('before-play')) await answer();
+      var completions = 0;
+      media.play(onDone: () => completions++);
+      if (disposed) media.dispose();
+      if (!reply.isCompleted) await answer();
+      expect(completions, disposed ? 0 : 1);
+      if (!disposed) media.play(onDone: () => completions++);
+      await tester.pump(const Duration(seconds: 5));
+      expect(completions, disposed ? 0 : 1);
+      expect(calls, ['open', if (scenario.endsWith('success')) 'close']);
+    });
+  }
+
+  testWidgets('video rotation turns only the texture and preserves displayed dimensions', (tester) async {
+    final dir = Directory.systemTemp.createTempSync('dsh-launch-rotation-');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final poster = File('${dir.path}/poster.gif')..writeAsBytesSync(_gif([10]));
+    const channel = MethodChannel('dsh/launch_clip');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    for (final rotation in <int?>[90, 270, null]) {
+      final calls = <String>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call.method);
+        return call.method == 'open' ? {'texture': 42, 'rotation': ?rotation} : null;
+      });
+      final media = (await tester.runAsync(() async {
+        final opened = await LaunchClip.open(
+          CustomLaunch(
+            kind: LaunchMediaKind.video,
+            path: '${dir.path}/clip.mp4',
+            poster: poster.path,
+            width: 90,
+            height: 160,
+            durationMs: 1000,
+          ),
+        );
+        // The native `open` it started without waiting has answered.
+        await Future<void>.delayed(Duration.zero);
+        return opened;
+      }))!;
+      media.play();
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Center(child: SizedBox(width: 90, height: 160, child: media.view())),
+        ),
+      );
+      await messenger.handlePlatformMessage(
+        channel.name,
+        const StandardMethodCodec().encodeMethodCall(const MethodCall('showing', {'texture': 42})),
+        (_) {},
+      );
+      await tester.pump();
+      expect(media.size, const Size(90, 160));
+      expect(tester.widget<RotatedBox>(find.byType(RotatedBox)).quarterTurns, (rotation ?? 0) ~/ 90);
+      expect(tester.getSize(find.byType(RotatedBox)), const Size(90, 160));
+      expect(tester.getSize(find.byType(Texture)), rotation == null ? const Size(90, 160) : const Size(160, 90));
+      expect(find.byType(RawImage), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+      media.dispose();
+      await tester.pump();
+      expect(calls, ['open', 'play', 'close']);
+    }
+  });
+
   testWidgets('two frames: 100 + 2000 ms, then exactly one completion', (tester) async {
     final media = await _open(tester, [10, 200]);
     expect(media.durations, [100, 2000]);
@@ -226,6 +341,39 @@ void main() {
     expect(media.completions, 0);
     expect(media.frameChanges, 0);
   });
+
+  for (final disposeOnDecode in [false, true]) {
+    testWidgets('dispose releases the prefetched GIF image (during decode: $disposeOnDecode)', (tester) async {
+      final media = await _open(tester, [200, 100]);
+      ui.Image? prefetched;
+      final previous = ui.Image.onCreate;
+      ui.Image.onCreate = (image) {
+        previous?.call(image);
+        if (prefetched != null || image.width != 1 || image.height != 1) return;
+        prefetched = image;
+        // The codec has made the handle but has not completed getNextFrame yet.
+        if (disposeOnDecode) media.dispose();
+      };
+      try {
+        media.play();
+        for (var i = 0; i < 100 && prefetched == null; i++) {
+          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 1)));
+          await tester.pump();
+        }
+        final image = prefetched;
+        expect(image, isNotNull, reason: 'The real codec must produce the second frame.');
+        expect(media.frameChanges, 0, reason: 'The first frame still owns its two-second hold.');
+        if (!disposeOnDecode) media.dispose();
+        await tester.pump();
+        expect(image!.debugDisposed, isTrue);
+        expect(media.completions, 0);
+      } finally {
+        ui.Image.onCreate = previous;
+        final image = prefetched;
+        if (image != null && !image.debugDisposed) image.dispose();
+      }
+    });
+  }
 
   testWidgets('dispose during a middle frame cancels completion', (tester) async {
     final media = await _open(tester, [10, 100, 200]);

@@ -1,20 +1,20 @@
 // IANA time zones for the run-time editor: the phone's own zone (the
 // default, like the official page's system zone), the zone list with UTC
 // offsets and Chinese city names, and wall-clock math in any zone. Rules come
-// from `package:timezone` (10-year window), the same IANA data the Host's
-// Temporal uses.
+// from the default IANA database in `package:timezone` so they cover the
+// editor's selectable dates and recurring-task preview.
 
 import 'dart:io';
 
 import 'package:flutter/services.dart';
-import 'package:timezone/data/latest_10y.dart' as tzdata;
+import 'package:timezone/data/latest.dart' as tzdata;
 import 'package:timezone/timezone.dart' as tz;
 
 import '../l10n/l10n.dart';
 
 bool _ready = false;
 
-/// Loads the zone rules once (a few milliseconds).
+/// Loads the zone rules once.
 void ensureTimeZones() {
   if (_ready) return;
   tzdata.initializeTimeZones();
@@ -53,69 +53,70 @@ Duration? zoneOffset(String name, {DateTime? at}) {
 }
 
 /// Chinese names for the zones people pick most; others show their city part.
-Map<String, String> get _zoneNames => {
-  'UTC': appL10n.featuresZoneUTC,
-  'Asia/Shanghai': appL10n.featuresZoneShanghai,
-  'Asia/Urumqi': appL10n.featuresZoneUrumqi,
-  'Asia/Hong_Kong': appL10n.featuresZoneHongKong,
-  'Asia/Macau': appL10n.featuresZoneMacau,
-  'Asia/Taipei': appL10n.featuresZoneTaipei,
-  'Asia/Tokyo': appL10n.featuresZoneTokyo,
-  'Asia/Seoul': appL10n.featuresZoneSeoul,
-  'Asia/Singapore': appL10n.featuresZoneSingapore,
-  'Asia/Kuala_Lumpur': appL10n.featuresZoneKualaLumpur,
-  'Asia/Bangkok': appL10n.featuresZoneBangkok,
-  'Asia/Ho_Chi_Minh': appL10n.featuresZoneHoChiMinh,
-  'Asia/Jakarta': appL10n.featuresZoneJakarta,
-  'Asia/Manila': appL10n.featuresZoneManila,
-  'Asia/Kolkata': appL10n.featuresZoneKolkata,
-  'Asia/Dubai': appL10n.featuresZoneDubai,
-  'Asia/Jerusalem': appL10n.featuresZoneJerusalem,
-  'Europe/London': appL10n.featuresZoneLondon,
-  'Europe/Dublin': appL10n.featuresZoneDublin,
-  'Europe/Lisbon': appL10n.featuresZoneLisbon,
-  'Europe/Paris': appL10n.featuresZoneParis,
-  'Europe/Berlin': appL10n.featuresZoneBerlin,
-  'Europe/Madrid': appL10n.featuresZoneMadrid,
-  'Europe/Rome': appL10n.featuresZoneRome,
-  'Europe/Amsterdam': appL10n.featuresZoneAmsterdam,
-  'Europe/Zurich': appL10n.featuresZoneZurich,
-  'Europe/Stockholm': appL10n.featuresZoneStockholm,
-  'Europe/Warsaw': appL10n.featuresZoneWarsaw,
-  'Europe/Athens': appL10n.featuresZoneAthens,
-  'Europe/Istanbul': appL10n.featuresZoneIstanbul,
-  'Europe/Moscow': appL10n.featuresZoneMoscow,
-  'Africa/Cairo': appL10n.featuresZoneCairo,
-  'Africa/Johannesburg': appL10n.featuresZoneJohannesburg,
-  'Africa/Lagos': appL10n.featuresZoneLagos,
-  'America/New_York': appL10n.featuresZoneNewYork,
-  'America/Toronto': appL10n.featuresZoneToronto,
-  'America/Chicago': appL10n.featuresZoneChicago,
-  'America/Denver': appL10n.featuresZoneDenver,
-  'America/Phoenix': appL10n.featuresZonePhoenix,
-  'America/Los_Angeles': appL10n.featuresZoneLosAngeles,
-  'America/Vancouver': appL10n.featuresZoneVancouver,
-  'America/Anchorage': appL10n.featuresZoneAnchorage,
-  'America/Mexico_City': appL10n.featuresZoneMexicoCity,
-  'America/Bogota': appL10n.featuresZoneBogota,
-  'America/Lima': appL10n.featuresZoneLima,
-  'America/Santiago': appL10n.featuresZoneSantiago,
-  'America/Sao_Paulo': appL10n.featuresZoneSaoPaulo,
-  'America/Argentina/Buenos_Aires': appL10n.featuresZoneBuenosAires,
-  'Pacific/Honolulu': appL10n.featuresZoneHonolulu,
-  'Pacific/Auckland': appL10n.featuresZoneAuckland,
-  'Australia/Sydney': appL10n.featuresZoneSydney,
-  'Australia/Melbourne': appL10n.featuresZoneMelbourne,
-  'Australia/Brisbane': appL10n.featuresZoneBrisbane,
-  'Australia/Perth': appL10n.featuresZonePerth,
+String? _zoneName(String name) => switch (name) {
+  'UTC' => appL10n.featuresZoneUTC,
+  'Asia/Shanghai' => appL10n.featuresZoneShanghai,
+  'Asia/Urumqi' => appL10n.featuresZoneUrumqi,
+  'Asia/Hong_Kong' => appL10n.featuresZoneHongKong,
+  'Asia/Macau' => appL10n.featuresZoneMacau,
+  'Asia/Taipei' => appL10n.featuresZoneTaipei,
+  'Asia/Tokyo' => appL10n.featuresZoneTokyo,
+  'Asia/Seoul' => appL10n.featuresZoneSeoul,
+  'Asia/Singapore' => appL10n.featuresZoneSingapore,
+  'Asia/Kuala_Lumpur' => appL10n.featuresZoneKualaLumpur,
+  'Asia/Bangkok' => appL10n.featuresZoneBangkok,
+  'Asia/Ho_Chi_Minh' => appL10n.featuresZoneHoChiMinh,
+  'Asia/Jakarta' => appL10n.featuresZoneJakarta,
+  'Asia/Manila' => appL10n.featuresZoneManila,
+  'Asia/Kolkata' => appL10n.featuresZoneKolkata,
+  'Asia/Dubai' => appL10n.featuresZoneDubai,
+  'Asia/Jerusalem' => appL10n.featuresZoneJerusalem,
+  'Europe/London' => appL10n.featuresZoneLondon,
+  'Europe/Dublin' => appL10n.featuresZoneDublin,
+  'Europe/Lisbon' => appL10n.featuresZoneLisbon,
+  'Europe/Paris' => appL10n.featuresZoneParis,
+  'Europe/Berlin' => appL10n.featuresZoneBerlin,
+  'Europe/Madrid' => appL10n.featuresZoneMadrid,
+  'Europe/Rome' => appL10n.featuresZoneRome,
+  'Europe/Amsterdam' => appL10n.featuresZoneAmsterdam,
+  'Europe/Zurich' => appL10n.featuresZoneZurich,
+  'Europe/Stockholm' => appL10n.featuresZoneStockholm,
+  'Europe/Warsaw' => appL10n.featuresZoneWarsaw,
+  'Europe/Athens' => appL10n.featuresZoneAthens,
+  'Europe/Istanbul' => appL10n.featuresZoneIstanbul,
+  'Europe/Moscow' => appL10n.featuresZoneMoscow,
+  'Africa/Cairo' => appL10n.featuresZoneCairo,
+  'Africa/Johannesburg' => appL10n.featuresZoneJohannesburg,
+  'Africa/Lagos' => appL10n.featuresZoneLagos,
+  'America/New_York' => appL10n.featuresZoneNewYork,
+  'America/Toronto' => appL10n.featuresZoneToronto,
+  'America/Chicago' => appL10n.featuresZoneChicago,
+  'America/Denver' => appL10n.featuresZoneDenver,
+  'America/Phoenix' => appL10n.featuresZonePhoenix,
+  'America/Los_Angeles' => appL10n.featuresZoneLosAngeles,
+  'America/Vancouver' => appL10n.featuresZoneVancouver,
+  'America/Anchorage' => appL10n.featuresZoneAnchorage,
+  'America/Mexico_City' => appL10n.featuresZoneMexicoCity,
+  'America/Bogota' => appL10n.featuresZoneBogota,
+  'America/Lima' => appL10n.featuresZoneLima,
+  'America/Santiago' => appL10n.featuresZoneSantiago,
+  'America/Sao_Paulo' => appL10n.featuresZoneSaoPaulo,
+  'America/Argentina/Buenos_Aires' => appL10n.featuresZoneBuenosAires,
+  'Pacific/Honolulu' => appL10n.featuresZoneHonolulu,
+  'Pacific/Auckland' => appL10n.featuresZoneAuckland,
+  'Australia/Sydney' => appL10n.featuresZoneSydney,
+  'Australia/Melbourne' => appL10n.featuresZoneMelbourne,
+  'Australia/Brisbane' => appL10n.featuresZoneBrisbane,
+  'Australia/Perth' => appL10n.featuresZonePerth,
+  _ => null,
 };
 
 /// Whether [name] is one of the zones people pick most (it has a Chinese
 /// name).
-bool isCommonZone(String name) => _zoneNames.containsKey(name);
+bool isCommonZone(String name) => _zoneName(name) != null;
 
 /// `上海`, `纽约`; unknown zones read their last segment (`Kathmandu`).
-String zoneCity(String name) => _zoneNames[name] ?? name.split('/').last.replaceAll('_', ' ');
+String zoneCity(String name) => _zoneName(name) ?? name.split('/').last.replaceAll('_', ' ');
 
 /// One selectable zone.
 class ZoneChoice {
@@ -231,7 +232,8 @@ tz.TZDateTime? inZone(DateTime instant, String zone) {
 }
 
 /// The instant of a wall-clock time in [zone]; null for an unknown zone or a
-/// time the zone skips (a DST gap), which the Host also skips.
+/// time the zone skips (a DST gap). Repeated times use the earlier occurrence,
+/// matching the Host.
 DateTime? zonedInstant(String zone, int year, int month, int day, int hour, int minute, [int second = 0]) {
   final location = zoneLocation(zone);
   if (location == null) return null;
@@ -239,5 +241,13 @@ DateTime? zonedInstant(String zone, int year, int month, int day, int hour, int 
   if (at.year != year || at.month != month || at.day != day || at.hour != hour || at.minute != minute) {
     return null;
   }
-  return DateTime.fromMillisecondsSinceEpoch(at.millisecondsSinceEpoch, isUtc: true);
+  final wall = DateTime.utc(year, month, day, hour, minute, second).millisecondsSinceEpoch;
+  var earliest = at.millisecondsSinceEpoch;
+  for (final timeZone in location.zones) {
+    final candidate = wall - timeZone.offset.inMilliseconds;
+    if (candidate < earliest && location.timeZone(candidate).offset == timeZone.offset) {
+      earliest = candidate;
+    }
+  }
+  return DateTime.fromMillisecondsSinceEpoch(earliest, isUtc: true);
 }

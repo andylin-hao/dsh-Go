@@ -57,7 +57,34 @@ void main() {
     expect(value.profileRevision, 3);
     expect(value.memoryMode, 'query');
     expect(value.memoryEpoch, isNull);
+    expect(value.phoneMemory, isFalse);
+    expect(value.phoneMemoryVersion, 0);
+    expect(value.chatUsage, isFalse);
     expect(requests, ['GET']);
+  });
+  test('phone selection and chat usage are explicit typed capabilities', () async {
+    handler = (req) =>
+        reply(req, 200, {...capability(), 'memoryMode': 'phone', 'phoneMemory': true, 'chatUsage': true});
+    final value = (await client.companionPromptCapability(session))!;
+    expect(value.phoneMemory, isTrue);
+    expect(value.phoneMemoryVersion, 2);
+    expect(value.chatUsage, isTrue);
+    expect(value.memoryMode, 'phone');
+    handler = (req) => reply(req, 200, {...capability(), 'phoneMemory': true, 'phoneMemoryVersion': 3});
+    expect((await client.companionPromptCapability(session))!.phoneMemoryVersion, 3);
+    for (final changes in [
+      {'memoryMode': 'phone'},
+      {'memoryMode': 'phone', 'phoneMemory': false},
+      {'phoneMemory': 'true'},
+      {'phoneMemory': null},
+      {'phoneMemoryVersion': 3},
+      {'phoneMemory': true, 'phoneMemoryVersion': '3'},
+      {'chatUsage': 'true'},
+      {'chatUsage': null},
+    ]) {
+      handler = (req) => reply(req, 200, {...capability(), ...changes});
+      await expectLater(client.companionPromptCapability(session), throwsA(isA<DshProtocolException>()));
+    }
   });
   test('memory authority capability is advisory, typed and backwards compatible', () async {
     handler = (req) => reply(req, 200, {...capability(), 'memoryMode': 'automatic', 'memoryEpoch': 7});
@@ -131,5 +158,77 @@ void main() {
     });
     await expectLater(client.prepareCompanionPromptContext(update), throwsA(isA<DshRemoteException>()));
     expect(requests, ['POST', 'POST', 'POST']);
+  });
+  test('a screen line is one write with its original id and time; old routes are skipped', () async {
+    const line = 'screen:bound-session:line-id';
+    const saidAtUtc = 1796126400000;
+    for (final status in [200, 202, 404]) {
+      handler = (req) async {
+        expect(req.uri.path, '$dshGoCompanionPath/screen-lines');
+        expect(jsonDecode(await utf8.decoder.bind(req).join()), {
+          'sessionId': session,
+          'id': line,
+          'text': '陪你看这一页。',
+          'saidAtUtc': saidAtUtc,
+          'source': {'provider': 'screen-provider', 'model': 'screen-model'},
+        });
+        await reply(req, status, status == 404 ? {} : {'ok': true});
+      };
+      await client.appendCompanionScreenLine(
+        sessionId: session,
+        id: line,
+        text: '陪你看这一页。',
+        saidAtUtc: saidAtUtc,
+        source: const ModelSelection(provider: 'screen-provider', model: 'screen-model'),
+      );
+    }
+    expect(requests, ['POST', 'POST', 'POST']);
+  });
+  test('phone ownership binds the exact generation without preparing a user request', () async {
+    const binding = {'sessionId': session, 'archiveId': 'phone', 'controlRevision': 4, 'historyAfterSeq': 7};
+    handler = (req) async {
+      expect(req.uri.path, '$dshGoCompanionPath/phone-memory/bind');
+      expect(req.headers.value('cookie'), 'dsh-auth-fixture=synthetic');
+      expect(jsonDecode(await utf8.decoder.bind(req).join()), binding);
+      await reply(req, 200, binding);
+    };
+    expect(await client.bindCompanionPhoneMemory(
+      sessionId: session, archiveId: 'phone', controlRevision: 4, historyAfterSeq: 7,
+    ), isTrue);
+    expect(requests, ['POST']);
+  });
+  test('phone binding skips only unsupported routes and never retries a rejected generation', () async {
+    Future<bool> bind() => client.bindCompanionPhoneMemory(
+      sessionId: session, archiveId: 'phone', controlRevision: 4, historyAfterSeq: 7,
+    );
+    handler = (req) => reply(req, 404, {'error': {'code': 'companion/not-found'}});
+    expect(await bind(), isFalse);
+    handler = (req) => reply(req, 404, {'error': {'code': 'route-not-found'}});
+    expect(await bind(), isFalse);
+    handler = (req) => reply(req, 409, {'error': {'code': 'companion/phone-memory-unsupported'}});
+    expect(await bind(), isFalse);
+    handler = (req) => reply(req, 409, {'error': {'code': 'companion/memory-context-stale'}});
+    await expectLater(bind(), throwsA(isA<DshRemoteException>().having(
+      (error) => error.code, 'code', 'companion/memory-context-stale',
+    )));
+    handler = (req) => reply(req, 200, {
+      'sessionId': session, 'archiveId': 'phone', 'controlRevision': 4, 'historyAfterSeq': 6,
+    });
+    await expectLater(bind(), throwsA(isA<DshProtocolException>()));
+    expect(requests, ['POST', 'POST', 'POST', 'POST', 'POST']);
+  });
+  test('a failed screen-line write never retries', () async {
+    handler = (req) => reply(req, 503, {'error': {'code': 'companion/session-unavailable'}});
+    await expectLater(
+      client.appendCompanionScreenLine(
+        sessionId: session,
+        id: 'screen:bound-session:line-id',
+        text: '陪你看这一页。',
+        saidAtUtc: 1796126400000,
+        source: const ModelSelection(provider: 'screen-provider', model: 'screen-model'),
+      ),
+      throwsA(isA<DshRemoteException>()),
+    );
+    expect(requests, ['POST']);
   });
 }

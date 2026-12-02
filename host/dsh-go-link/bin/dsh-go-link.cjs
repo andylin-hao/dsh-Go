@@ -26,13 +26,15 @@ const { spawn } = require('child_process')
 
 const { EventEmitter } = require('events')
 
-const VERSION = '0.3.1'
+const VERSION = '0.3.5'
 const PROTOCOL = 1
 /**
  * What this daemon offers in protocol 1; the phone uses a feature only when it is listed.
  * `agents.acp.v2`: per-agent environment, bypass, and the folder's earlier sessions to resume.
+ * `agents.files.v1`: file attachments uploaded to the session folder alongside prompts.
+ * `agents.config.v1`: session model & ACP config options (`sessions.setModel`, `sessions.setConfig`).
  */
-const CAPS = ['phone.mcp.v1', 'rpc.v1', 'agents.acp.v1', 'agents.acp.v2', 'lan.v1']
+const CAPS = ['phone.mcp.v1', 'rpc.v1', 'agents.acp.v1', 'agents.acp.v2', 'agents.files.v1', 'agents.config.v1', 'lan.v1']
 const PAIR_TTL_MS = 10 * 60 * 1000
 /** A daemon with nothing to do (no phone, agents, running session or network listener) exits after this. */
 const IDLE_EXIT_MS = 30 * 60 * 1000
@@ -687,6 +689,12 @@ const ACP_PROTOCOL = 1
 const MAX_EVENTS_KEPT = 4000
 const MAX_EVENT_BYTES = 512 * 1024
 const MAX_WATCH_EVENTS = 1500
+/** Bounds one `sessions.watch` JSON reply so a busy session never overflows MAX_LINE or phone RAM. */
+const MAX_WATCH_BYTES = 2 * 1024 * 1024
+const MAX_REPLAY_CHUNK_CHARS = 32 * 1024
+const MAX_FILES_PER_PROMPT = 8
+const MAX_FILE_BYTES = 8 * 1024 * 1024
+const MAX_PROMPT_FILES_BYTES = 10 * 1024 * 1024
 /** The agent's record of a session newer than ours by more than this: it went on elsewhere. */
 const OUTSIDE_SLACK_MS = 30 * 1000
 /** Opening a session checks the agent's record at most this often. */
@@ -703,6 +711,50 @@ const AGENT_DEFAULTS = [
   { id: 'opencode', name: 'OpenCode', needs: 'opencode', command: ['opencode', 'acp'] },
   { id: 'gemini', name: 'Gemini CLI', needs: 'gemini', command: ['gemini', '--experimental-acp'] }
 ]
+
+const AGY_TOOL_PERMISSIONS = [
+  { value: 'request-review', name: 'Request review', description: 'Ask before edits, commands, and network calls.' },
+  { value: 'proceed-in-sandbox', name: 'Proceed in sandbox', description: 'Run sandboxed commands automatically; ask before leaving sandbox.' },
+  { value: 'always-proceed', name: 'Always proceed', description: 'Approve tool permission requests automatically (except explicit deny rules).' },
+  { value: 'strict', name: 'Strict', description: 'Always ask before every non-read operation, overriding auto modes.' }
+]
+
+function agySettingsFile (env = process.env) {
+  if (env.DSH_GO_LINK_AGY_SETTINGS) return env.DSH_GO_LINK_AGY_SETTINGS
+  return path.join(os.homedir(), '.gemini', 'antigravity-cli', 'settings.json')
+}
+
+function readAgyToolPermission (env = process.env) {
+  const data = readJson(agySettingsFile(env))
+  const v = data && typeof data.toolPermission === 'string' ? data.toolPermission : ''
+  return AGY_TOOL_PERMISSIONS.some((p) => p.value === v) ? v : 'request-review'
+}
+
+function writeAgyToolPermission (value, env = process.env) {
+  const v = String(value || '')
+  if (!AGY_TOOL_PERMISSIONS.some((p) => p.value === v)) {
+    throw Object.assign(new Error('Invalid Antigravity toolPermission value.'), { code: 'bad_config' })
+  }
+  const file = agySettingsFile(env)
+  ensureDir(path.dirname(file))
+  let obj = {}
+  if (fs.existsSync(file)) {
+    const raw = fs.readFileSync(file, 'utf8').trim()
+    if (raw) {
+      let parsed
+      try { parsed = JSON.parse(raw) } catch (e) {
+        throw Object.assign(new Error('Antigravity settings.json is not valid JSON.'), { code: 'bad_settings' })
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw Object.assign(new Error('Antigravity settings.json must be a JSON object.'), { code: 'bad_settings' })
+      }
+      obj = parsed
+    }
+  }
+  obj.toolPermission = v
+  writeAtomic(file, JSON.stringify(obj, null, 2) + '\n')
+  return v
+}
 
 /** [cmd] on PATH (or as a path), as an absolute path; null when absent. npx also next to this Node. */
 function which (cmd, env = process.env) {
@@ -863,6 +915,7 @@ class AgentSession {
     this.stderr = []
     this.replaying = null
     this.replayUser = null
+    this.replayChunk = null
     /** The check against the agent's own record in flight (refreshFromAgent), and when it last ran. */
     this.checking = null
     this.checkedAt = 0
@@ -887,10 +940,27 @@ class AgentSession {
 
   summary () {
     const m = this.meta
+    let configOptions = Array.isArray(m.configOptions) ? [...m.configOptions] : null
+    if (m.agent === 'antigravity') {
+      const list = configOptions ? [...configOptions] : []
+      if (!list.some((o) => o && (o.category === 'tool_permission' || o.id === 'tool_permission'))) {
+        list.push({
+          id: 'tool_permission',
+          name: 'Tool permission',
+          category: 'tool_permission',
+          type: 'select',
+          currentValue: readAgyToolPermission(),
+          options: AGY_TOOL_PERMISSIONS
+        })
+      }
+      configOptions = list
+    }
     return {
       id: m.id, agent: m.agent, agentName: m.agentName, cwd: m.cwd, title: m.title || null,
       createdAt: m.createdAt, updatedAt: m.updatedAt, status: this.status, seq: this.seq,
-      modes: m.modes || null, pending: [...this.permissions.keys()], bypass: this.bypassOn(),
+      modes: m.modes || null, models: m.models || null,
+      configOptions,
+      pending: [...this.permissions.keys()], bypass: this.bypassOn(),
       agentSessionId: m.agentSessionId || null
     }
   }
@@ -930,11 +1000,24 @@ class AgentSession {
     this.daemon.sessionChanged(this)
   }
 
-  /** The events after [afterSeq] (at most [limit], the latest), and whether older ones were cut. */
-  since (afterSeq, limit = MAX_WATCH_EVENTS) {
+  /** The events after [afterSeq] (at most [limit] and [maxBytes], the latest), and whether older ones were cut. */
+  since (afterSeq, limit = MAX_WATCH_EVENTS, maxBytes = MAX_WATCH_BYTES) {
     this.load()
     const after = this.events.filter((e) => e.seq > afterSeq)
-    return { events: after.slice(-limit), truncated: after.length > limit || (this.events.length > 0 && this.events[0].seq > afterSeq + 1) }
+    const slice = after.slice(-limit)
+    let bytes = 0
+    let start = slice.length
+    for (let i = slice.length - 1; i >= 0; i--) {
+      const size = Buffer.byteLength(JSON.stringify(slice[i]), 'utf8') + 2
+      if (start < slice.length && bytes + size > maxBytes) break
+      bytes += size
+      start = i
+    }
+    const events = slice.slice(start)
+    return {
+      events,
+      truncated: after.length > events.length || (this.events.length > 0 && this.events[0].seq > afterSeq + 1)
+    }
   }
 
   /** The agent running with its ACP session open (a start in progress is waited for, not repeated). */
@@ -991,12 +1074,15 @@ class AgentSession {
       if (this.meta.agentSessionId && this.capabilities.loadSession) {
         // Our own sessions already have their history; an imported one takes it from this replay.
         this.replaying = this.meta.imported ? 'record' : 'drop'
-        const wanted = this.meta.modes && this.meta.modes.currentModeId
+        const wantedMode = (this.modeConfigOption() && this.modeConfigOption().currentValue) || (this.meta.modes && this.meta.modes.currentModeId)
+        const wantedModel = (this.modelConfigOption() && this.modelConfigOption().currentValue) || (this.meta.models && this.meta.models.currentModelId)
+        const wantedEffort = this.effortConfigOption() && this.effortConfigOption().currentValue
         let loaded
         try {
           loaded = await peer.request('session/load', { sessionId: this.meta.agentSessionId, cwd: this.meta.cwd, mcpServers })
         } finally {
           this.flushReplayUser()
+          this.flushReplayChunk()
           this.replaying = null
         }
         if (this.meta.imported) {
@@ -1005,9 +1091,25 @@ class AgentSession {
         }
         this.meta.syncedAt = Date.now()
         if (loaded && loaded.modes) this.meta.modes = loaded.modes
+        if (loaded && loaded.models) this.meta.models = loaded.models
+        if (loaded && Array.isArray(loaded.configOptions)) this.meta.configOptions = loaded.configOptions
+        this.syncMetaFromConfigOptions()
         if (!this.meta.initialMode && this.meta.modes) this.meta.initialMode = this.meta.modes.currentModeId
-        // The mode the session had before this restart (bypass included), as the agent confirms it.
-        if (wanted && this.meta.modes && this.meta.modes.currentModeId !== wanted) await this.applyMode(wanted)
+        // The mode, model and effort the session had before this restart, as the agent confirms them.
+        if (wantedMode) {
+          const modeOpt = this.modeConfigOption()
+          if (modeOpt && modeOpt.currentValue !== wantedMode) await this.applyConfigOption(modeOpt, wantedMode)
+          else if (!modeOpt && this.meta.modes && this.meta.modes.currentModeId !== wantedMode) await this.applyMode(wantedMode)
+        }
+        if (wantedModel) {
+          const modelOpt = this.modelConfigOption()
+          if (modelOpt && modelOpt.currentValue !== wantedModel) await this.applyConfigOption(modelOpt, wantedModel)
+          else if (!modelOpt && this.meta.models && this.meta.models.currentModelId !== wantedModel) await this.applyLegacyModel(wantedModel)
+        }
+        if (wantedEffort) {
+          const effortOpt = this.effortConfigOption()
+          if (effortOpt && effortOpt.currentValue !== wantedEffort) await this.applyConfigOption(effortOpt, wantedEffort)
+        }
       } else {
         if (this.meta.imported) throw Object.assign(new Error('This agent cannot reopen earlier sessions.'), { code: 'resume_unsupported' })
         if (this.meta.agentSessionId) this.append({ kind: 'notice', code: 'context_lost' })
@@ -1018,6 +1120,9 @@ class AgentSession {
           this.meta.modes = created.modes
           this.meta.initialMode = created.modes.currentModeId
         }
+        if (created && created.models) this.meta.models = created.models
+        if (created && Array.isArray(created.configOptions)) this.meta.configOptions = created.configOptions
+        this.syncMetaFromConfigOptions()
       }
       // Bypass asked for at creation, for an agent that does it with a mode.
       if (this.meta.bypass && def.bypass && def.bypass.mode) {
@@ -1044,20 +1149,53 @@ class AgentSession {
 
   onAgentNotification (method, params) {
     if (method !== 'session/update' || !params || typeof params.update !== 'object') return
-    if (this.replaying === 'drop') return // session/load replays the history we already have
     const update = params.update
+    // Always capture mode/model/config metadata updates, even while dropping replayed transcript history.
+    let metaChanged = false
+    if (update.sessionUpdate === 'current_mode_update' && typeof update.currentModeId === 'string') {
+      if (this.meta.modes) this.meta.modes.currentModeId = update.currentModeId
+      const modeOpt = this.modeConfigOption()
+      if (modeOpt) modeOpt.currentValue = update.currentModeId
+      metaChanged = true
+    }
+    if (update.sessionUpdate === 'current_model_update' && typeof update.currentModelId === 'string') {
+      if (this.meta.models) this.meta.models.currentModelId = update.currentModelId
+      else this.meta.models = { currentModelId: update.currentModelId, availableModels: [] }
+      const modelOpt = this.modelConfigOption()
+      if (modelOpt) modelOpt.currentValue = update.currentModelId
+      metaChanged = true
+    }
+    if (update.sessionUpdate === 'config_option_update' && Array.isArray(update.configOptions)) {
+      this.meta.configOptions = update.configOptions
+      this.syncMetaFromConfigOptions()
+      metaChanged = true
+    }
+    if (metaChanged) {
+      this.daemon.saveSessions()
+      this.daemon.sessionChanged(this)
+    }
+    if (this.replaying === 'drop') return // session/load replays the history we already have
     if (this.replaying === 'record' && update.sessionUpdate === 'user_message_chunk') {
+      this.flushReplayChunk()
       // What the person said, replayed in chunks: one `user` event, like a prompt sent from here.
       const c = update.content
       if (c && c.type === 'text' && typeof c.text === 'string') this.replayUser = (this.replayUser || '') + c.text
       return
     }
-    this.flushReplayUser()
-    if (update.sessionUpdate === 'current_mode_update' && this.meta.modes) {
-      this.meta.modes.currentModeId = update.currentModeId
-      this.daemon.saveSessions()
-      this.daemon.sessionChanged(this)
+    if (this.replaying === 'record' &&
+        (update.sessionUpdate === 'agent_message_chunk' || update.sessionUpdate === 'agent_thought_chunk') &&
+        update.content && update.content.type === 'text' && typeof update.content.text === 'string') {
+      this.flushReplayUser()
+      // Coalesce replayed token chunks so loading a long session does not flood the phone with thousands of tiny events.
+      if (this.replayChunk && (this.replayChunk.kind !== update.sessionUpdate || this.replayChunk.text.length + update.content.text.length > MAX_REPLAY_CHUNK_CHARS)) {
+        this.flushReplayChunk()
+      }
+      if (!this.replayChunk) this.replayChunk = { kind: update.sessionUpdate, text: update.content.text }
+      else this.replayChunk.text += update.content.text
+      return
     }
+    this.flushReplayUser()
+    this.flushReplayChunk()
     this.append({ kind: 'update', update })
   }
 
@@ -1065,6 +1203,14 @@ class AgentSession {
     const text = this.replayUser
     this.replayUser = null
     if (text && text.trim()) this.append({ kind: 'user', text, images: 0 })
+  }
+
+  flushReplayChunk () {
+    const chunk = this.replayChunk
+    this.replayChunk = null
+    if (chunk && chunk.text) {
+      this.append({ kind: 'update', update: { sessionUpdate: chunk.kind, content: { type: 'text', text: chunk.text } } })
+    }
   }
 
   onAgentRequest (method, params) {
@@ -1097,15 +1243,56 @@ class AgentSession {
     this.permissions.clear()
   }
 
-  async prompt (text, images = []) {
+  /** Writes uploaded prompt attachments into a safe folder for the agent to read. */
+  savePromptFiles (files) {
+    if (!Array.isArray(files) || !files.length) return []
+    const out = []
+    let totalBytes = 0
+    let dir = path.join(this.meta.cwd, '.dsh-go-uploads')
+    try {
+      ensureDir(dir)
+    } catch (e) {
+      dir = path.join(path.dirname(this.daemon.files.sessions), 'uploads', this.id)
+      ensureDir(dir)
+    }
+    const stamp = Date.now().toString(36)
+    let index = 0
+    for (const f of files.slice(0, MAX_FILES_PER_PROMPT)) {
+      if (!f || typeof f.data !== 'string' || !f.data) continue
+      const buf = Buffer.from(f.data, 'base64')
+      if (!buf.length) continue
+      if (buf.length > MAX_FILE_BYTES) throw Object.assign(new Error('Attached file is too large.'), { code: 'file_too_large' })
+      totalBytes += buf.length
+      if (totalBytes > MAX_PROMPT_FILES_BYTES) throw Object.assign(new Error('Attached files are too large.'), { code: 'file_too_large' })
+      const rawName = typeof f.name === 'string' && f.name.trim() ? path.basename(f.name.trim()) : `attachment-${index + 1}`
+      const safe = rawName.replace(/[^A-Za-z0-9._\-\u4e00-\u9fff]+/g, '_').replace(/^\.+/, '').slice(0, 80) || `file-${index + 1}`
+      const savedPath = path.join(dir, `${stamp}-${++index}-${safe}`)
+      fs.writeFileSync(savedPath, buf, { mode: 0o600 })
+      out.push({ name: rawName, path: savedPath, mimeType: typeof f.mimeType === 'string' ? f.mimeType : '' })
+    }
+    return out
+  }
+
+  async prompt (text, images = [], files = []) {
     if (this.status === 'closed') throw Object.assign(new Error('This session is closed.'), { code: 'closed' })
     if (this.status === 'running') throw Object.assign(new Error('The agent is still working.'), { code: 'busy' })
     await this.ensureProcess()
-    if (!this.meta.title) this.meta.title = text.replace(/\s+/g, ' ').trim().slice(0, 80)
-    this.append({ kind: 'user', text, images: images.length })
+    const saved = this.savePromptFiles(files)
+    if (!this.meta.title) {
+      const fallback = saved.length ? saved[0].name : (images.length ? 'Image' : '')
+      this.meta.title = (text.replace(/\s+/g, ' ').trim() || fallback).slice(0, 80)
+    }
+    const userEvent = this.append({ kind: 'user', text, images: images.length, ...(saved.length ? { files: saved.map((f) => f.name) } : {}) })
     this.setStatus('running')
-    const prompt = [{ type: 'text', text }]
+    let promptText = text
+    if (saved.length) {
+      const note = '[Attached files saved on this computer:\n' + saved.map((f) => `- ${f.name}: ${f.path}`).join('\n') + '\n]'
+      promptText = promptText.trim() ? `${promptText}\n\n${note}` : note
+    }
+    const prompt = []
+    if (promptText) prompt.push({ type: 'text', text: promptText })
     for (const img of images) if (img && img.data && img.mimeType) prompt.push({ type: 'image', data: img.data, mimeType: img.mimeType })
+    if (!prompt.length) prompt.push({ type: 'text', text: '' })
     this.peer.request('session/prompt', { sessionId: this.meta.agentSessionId, prompt }).then(
       (r) => {
         // The agent wrote this turn to its own record: we have all of it.
@@ -1120,6 +1307,7 @@ class AgentSession {
       this.daemon.turnEnded(this)
       if (this.status === 'running') this.setStatus(this.peer ? 'idle' : 'stopped')
     })
+    return userEvent.seq
   }
 
   cancel () {
@@ -1127,12 +1315,159 @@ class AgentSession {
     this.cancelPermissions()
   }
 
-  async setMode (modeId) {
+  findConfigOption (pred) {
+    if (!Array.isArray(this.meta.configOptions)) return null
+    return this.meta.configOptions.find((o) => o && typeof o === 'object' && pred(o)) || null
+  }
+
+  modelConfigOption () { return this.findConfigOption((o) => o.category === 'model' || o.id === 'model') }
+
+  effortConfigOption () {
+    return this.findConfigOption((o) =>
+      o.category === 'thought_level' || o.id === 'thought_level' || o.id === 'reasoning_effort' || o.id === 'effort')
+  }
+
+  modeConfigOption () { return this.findConfigOption((o) => o.category === 'mode' || o.id === 'mode') }
+
+  hasChoiceValue (opt, value) {
+    if (!opt || !Array.isArray(opt.options)) return false
+    for (const item of opt.options) {
+      if (!item || typeof item !== 'object') continue
+      if (Array.isArray(item.options)) {
+        if (item.options.some((sub) => sub && sub.value === value)) return true
+      } else if (item.value === value) {
+        return true
+      }
+    }
+    return false
+  }
+
+  /** Ensures the ACP process is loaded so its model/config options are populated. */
+  async refreshConfig () {
+    if (this.status === 'closed') throw Object.assign(new Error('This session is closed.'), { code: 'closed' })
+    if (this.peer && !this.peer.closed && (Array.isArray(this.meta.configOptions) || this.meta.models)) return
     await this.ensureProcess()
-    await this.peer.request('session/set_mode', { sessionId: this.meta.agentSessionId, modeId: String(modeId) })
-    if (this.meta.modes) this.meta.modes.currentModeId = String(modeId)
+  }
+
+  async setMode (modeId) {
+    if (this.status === 'closed') throw Object.assign(new Error('This session is closed.'), { code: 'closed' })
+    await this.ensureProcess()
+    const id = String(modeId)
+    const modeOpt = this.modeConfigOption()
+    if (modeOpt) {
+      await this.setConfig(modeOpt.id, id)
+      return
+    }
+    await this.peer.request('session/set_mode', { sessionId: this.meta.agentSessionId, modeId: id })
+    if (this.meta.modes) this.meta.modes.currentModeId = id
     this.daemon.saveSessions()
     this.daemon.sessionChanged(this)
+  }
+
+  syncMetaFromConfigOptions () {
+    if (!Array.isArray(this.meta.configOptions)) return
+    for (const opt of this.meta.configOptions) {
+      if (!opt || typeof opt !== 'object') continue
+      if ((opt.category === 'mode' || opt.id === 'mode') && this.meta.modes && typeof opt.currentValue === 'string') {
+        this.meta.modes.currentModeId = opt.currentValue
+      }
+      if ((opt.category === 'model' || opt.id === 'model') && this.meta.models && typeof opt.currentValue === 'string') {
+        this.meta.models.currentModelId = opt.currentValue
+      }
+    }
+  }
+
+  async setConfig (configId, value) {
+    if (this.status === 'closed') throw Object.assign(new Error('This session is closed.'), { code: 'closed' })
+    const id = String(configId || '')
+    if (!id) throw Object.assign(new Error('Missing configId.'), { code: 'bad_config' })
+    if (this.meta.agent === 'antigravity' && id === 'tool_permission' && !this.findConfigOption((o) => o.id === 'tool_permission')) {
+      if (this.status === 'running' || this.status === 'starting' || this.permissions.size) {
+        throw Object.assign(new Error('The agent is still working.'), { code: 'busy' })
+      }
+      writeAgyToolPermission(value)
+      for (const s of this.daemon.sessions.values()) {
+        if (s.meta.agent !== 'antigravity' || s.status === 'closed') continue
+        if (s.status === 'idle' && !s.permissions.size) await s.stopProcess()
+        this.daemon.sessionChanged(s)
+      }
+      return
+    }
+    await this.ensureProcess()
+    const val = typeof value === 'boolean' ? value : String(value ?? '')
+    const target = this.findConfigOption((o) => o.id === id)
+    let res = null
+    try {
+      res = await this.peer.request('session/set_config_option', {
+        sessionId: this.meta.agentSessionId,
+        configId: id,
+        value: val
+      })
+    } catch (e) {
+      if (e && e.code === -32601 && target && typeof val === 'string') {
+        if (target.category === 'model' || target.id === 'model') {
+          await this.peer.request('session/set_model', { sessionId: this.meta.agentSessionId, modelId: val })
+        } else if (target.category === 'mode' || target.id === 'mode') {
+          await this.peer.request('session/set_mode', { sessionId: this.meta.agentSessionId, modeId: val })
+        } else {
+          throw e
+        }
+      } else {
+        throw e
+      }
+    }
+    if (res && Array.isArray(res.configOptions)) {
+      this.meta.configOptions = res.configOptions
+    } else if (Array.isArray(this.meta.configOptions)) {
+      for (const opt of this.meta.configOptions) {
+        if (opt && opt.id === id) opt.currentValue = val
+      }
+    }
+    this.syncMetaFromConfigOptions()
+    this.daemon.saveSessions()
+    this.daemon.sessionChanged(this)
+  }
+
+  async setModel (modelId) {
+    if (this.status === 'closed') throw Object.assign(new Error('This session is closed.'), { code: 'closed' })
+    await this.ensureProcess()
+    const id = String(modelId || '')
+    if (!id) throw Object.assign(new Error('Missing modelId.'), { code: 'bad_model' })
+    const cfg = this.modelConfigOption()
+    if (cfg) {
+      await this.setConfig(cfg.id, id)
+      return
+    }
+    await this.peer.request('session/set_model', { sessionId: this.meta.agentSessionId, modelId: id })
+    if (this.meta.models) this.meta.models.currentModelId = id
+    this.daemon.saveSessions()
+    this.daemon.sessionChanged(this)
+  }
+
+  /** Best-effort config option restore while starting; refusal is ignored so load completes. */
+  async applyConfigOption (opt, value) {
+    if (!opt || !this.hasChoiceValue(opt, value)) return
+    try {
+      const res = await this.peer.request('session/set_config_option', {
+        sessionId: this.meta.agentSessionId,
+        configId: opt.id,
+        value
+      })
+      if (res && Array.isArray(res.configOptions)) this.meta.configOptions = res.configOptions
+      else opt.currentValue = value
+      this.syncMetaFromConfigOptions()
+    } catch (e) {}
+  }
+
+  /** Best-effort legacy model restore while starting; refusal is ignored so load completes. */
+  async applyLegacyModel (modelId) {
+    const offered = this.meta.models && Array.isArray(this.meta.models.availableModels) &&
+      this.meta.models.availableModels.some((m) => m && (m.modelId === modelId || m.id === modelId))
+    if (!offered) return
+    try {
+      await this.peer.request('session/set_model', { sessionId: this.meta.agentSessionId, modelId })
+      this.meta.models.currentModelId = modelId
+    } catch (e) {}
   }
 
   /** set_mode on the running agent while it starts; a refusal is logged, the session goes on. */
@@ -1972,12 +2307,13 @@ class Daemon {
       case 'sessions.prompt': {
         const text = typeof p.text === 'string' ? p.text : ''
         const images = Array.isArray(p.images) ? p.images.slice(0, 8) : []
-        if (!text.trim() && !images.length) throw Object.assign(new Error('Nothing to send.'), { code: 'empty' })
+        const files = Array.isArray(p.files) ? p.files.slice(0, MAX_FILES_PER_PROMPT) : []
+        if (!text.trim() && !images.length && !files.length) throw Object.assign(new Error('Nothing to send.'), { code: 'empty' })
         const s = this.session(p.id)
         this.takeEnv(s.meta.agent, p.env)
         if (s.checking) await s.checking
-        await s.prompt(text, images)
-        return {}
+        const seq = await s.prompt(text, images, files)
+        return { seq }
       }
       case 'sessions.cancel':
         this.session(p.id).cancel()
@@ -1989,7 +2325,33 @@ class Daemon {
         const s = this.session(p.id)
         this.takeEnv(s.meta.agent, p.env)
         await s.setMode(p.modeId)
-        return {}
+        return { session: s.summary() }
+      }
+      case 'sessions.setModel': {
+        const s = this.session(p.id)
+        this.takeEnv(s.meta.agent, p.env)
+        await s.setModel(p.modelId)
+        return { session: s.summary() }
+      }
+      case 'sessions.setConfig': {
+        const s = this.session(p.id)
+        this.takeEnv(s.meta.agent, p.env)
+        await s.setConfig(p.configId, p.value)
+        return { session: s.summary() }
+      }
+      case 'sessions.refreshConfig': {
+        const s = this.session(p.id)
+        this.takeEnv(s.meta.agent, p.env)
+        await s.refreshConfig()
+        return { session: s.summary() }
+      }
+      case 'sessions.rename': {
+        const s = this.session(p.id)
+        const raw = typeof p.title === 'string' ? p.title.replace(/\s+/g, ' ').trim() : ''
+        s.meta.title = raw ? raw.slice(0, 200) : null
+        this.saveSessions()
+        this.sessionChanged(s)
+        return { session: s.summary() }
       }
       case 'sessions.close':
         this.session(p.id).close()

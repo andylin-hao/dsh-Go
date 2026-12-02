@@ -8,9 +8,9 @@ import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../runtime/runtime_bridge.dart';
 import '../../runtime/runtime_state.dart';
@@ -30,6 +30,8 @@ import '../bots/bots_page.dart' show BotsPage, UnreadBadge;
 import '../remote_agents/agent_chat_page.dart' show AgentChatPage;
 import '../remote_agents/agents_page.dart' show RemoteAgentsPage, agentStatusText, startAgentSession;
 import '../chat/media/media_format.dart' show chatTitleShown;
+import '../companion/companion_drawer_row.dart';
+import '../companion/companion_page.dart';
 import '../common/app_sheet.dart';
 import '../common/empty_view.dart';
 import '../common/pressable.dart';
@@ -148,6 +150,10 @@ class SessionsDrawer extends ConsumerWidget {
     // A phone on its side: the top of the drawer (brand, search, filters)
     // would leave room for two conversations, so it scrolls away with them.
     final short = MediaQuery.sizeOf(context).height < WindowClass.compactHeight;
+    // What WorkspaceSwitcher shows anything for: the host's workspaces, or a
+    // read-only list it is keeping on screen meanwhile.
+    final switcher =
+        ref.watch(workspacesProvider.select((s) => s.ready)) || ref.watch(drawerScopeProvider)?.readOnly == true;
     final top = <Widget>[
       AnimatedSwitcher(
         duration: quick,
@@ -190,20 +196,34 @@ class SessionsDrawer extends ConsumerWidget {
         padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
         onDetails: () => onOpen(DrawerDestination.engine),
       ),
-      SessionSearchBar(onClose: onClose),
-      // The workspace switcher (once the host's workspace list has
-      // arrived) and the list's options, then the status filters.
-      SmoothSize(
-        duration: AppMotion.of(context, AppMotion.standard),
-        curve: AppMotion.std,
-        alignment: Alignment.topCenter,
-        child: Row(
-          children: [
-            Expanded(child: WorkspaceSwitcher(onManage: manageWorkspaces)),
-            _ViewOptionsKey(onClose: onClose),
-          ],
-        ),
+      SessionSearchBar(
+        onClose: onClose,
+        trailing: switcher ? null : _ViewOptionsKey(onClose: onClose, besideSearch: true),
       ),
+      // 伙伴小屋 has a fixed place here, whatever list or host is showing.
+      CompanionDrawerRow(
+        onTap: () {
+          Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const CompanionPage(sections: true)));
+          // Close once the page covers us, so "back" lands on the chat.
+          Future<void>.delayed(AppMotion.slow, onClose);
+        },
+      ),
+      // The workspace switcher (once the host's workspace list has
+      // arrived) and the list's options, then the status filters. With no
+      // switcher the options sit beside the search bar instead of alone on an
+      // empty row.
+      if (switcher)
+        SmoothSize(
+          duration: AppMotion.of(context, AppMotion.standard),
+          curve: AppMotion.std,
+          alignment: Alignment.topCenter,
+          child: Row(
+            children: [
+              Expanded(child: WorkspaceSwitcher(onManage: manageWorkspaces)),
+              _ViewOptionsKey(onClose: onClose),
+            ],
+          ),
+        ),
       SmoothSize(
         duration: AppMotion.of(context, AppMotion.standard),
         curve: AppMotion.std,
@@ -414,19 +434,22 @@ class NewChatButton extends StatelessWidget {
 /// 「对话列表」 options at the end of the workspace row, its circle on the 10
 /// line; only while there are conversations to organise.
 class _ViewOptionsKey extends ConsumerWidget {
-  const _ViewOptionsKey({required this.onClose});
+  const _ViewOptionsKey({required this.onClose, this.besideSearch = false});
 
   final VoidCallback onClose;
+
+  /// Inside the search bar's row, whose padding already ends on the 10 line.
+  final bool besideSearch;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final scope = ref.watch(drawerScopeProvider);
     final filtered = ref.watch(drawerFilterProvider) != DrawerFilter.all;
     ref.watch(sessionsProvider);
-    final hasArchived = ref.read(sessionsProvider.notifier).archivedSessions.isNotEmpty;
+    late final hasArchived = ref.read(sessionsProvider.notifier).archivedSessions.isNotEmpty;
     if (scope == null || (scope.sessions.isEmpty && !filtered && !hasArchived)) return const SizedBox.shrink();
     return Padding(
-      padding: const EdgeInsets.only(right: 10),
+      padding: besideSearch ? const EdgeInsets.only(left: 6) : const EdgeInsets.only(right: 10),
       child: DrawerViewButton(onTap: () => openDrawerViewOptions(context, ref, onClose: onClose)),
     );
   }
@@ -1033,7 +1056,7 @@ class _RemoteEmptyState extends ConsumerWidget {
 
 /// The side bar of an SSH host without DSH: its agent sessions (dsh-go-link),
 /// newest first, each opening its chat, and a row for a new one.
-class _AgentsOnlyList extends StatelessWidget {
+class _AgentsOnlyList extends ConsumerWidget {
   const _AgentsOnlyList({required this.computer, required this.hostName, required this.onClose});
 
   final AgentComputer computer;
@@ -1041,7 +1064,7 @@ class _AgentsOnlyList extends StatelessWidget {
   final VoidCallback onClose;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final l10n = context.l10n;
     final theme = Theme.of(context);
     final colors = DshColors.of(context);
@@ -1049,6 +1072,15 @@ class _AgentsOnlyList extends StatelessWidget {
     void open(Route<void> route) {
       unawaited(Navigator.of(context).push(route));
       Future<void>.delayed(AppMotion.slow, onClose);
+    }
+
+    Future<void> renameSession(String sessionId, String currentTitle) async {
+      final next = await showTextPrompt(context, title: l10n.commonRename, initial: currentTitle, maxLength: 200);
+      if (next == null || next == currentTitle) return;
+      final ok = await ref.read(remoteAgentsProvider.notifier).rename(computer.id, sessionId, next);
+      if (!ok && context.mounted) {
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content: Text(appL10n.shellRenameFailed)));
+      }
     }
 
     return ListView(
@@ -1072,6 +1104,7 @@ class _AgentsOnlyList extends StatelessWidget {
                 : null,
             icon: AppIcons.bot,
             onTap: () => open(AgentChatPage.route(computer: computer.id, session: s.id)),
+            onLongPress: () => unawaited(renameSession(s.id, s.title?.trim() ?? '')),
           ),
         if (computer.available.isNotEmpty)
           _AgentSessionRow(
@@ -1089,13 +1122,21 @@ class _AgentsOnlyList extends StatelessWidget {
 }
 
 class _AgentSessionRow extends StatelessWidget {
-  const _AgentSessionRow({required this.title, required this.icon, this.subtitle, this.tone, this.onTap});
+  const _AgentSessionRow({
+    required this.title,
+    required this.icon,
+    this.subtitle,
+    this.tone,
+    this.onTap,
+    this.onLongPress,
+  });
 
   final String title;
   final String? subtitle;
   final IconData icon;
   final StatusTone? tone;
   final VoidCallback? onTap;
+  final VoidCallback? onLongPress;
 
   @override
   Widget build(BuildContext context) {
@@ -1106,6 +1147,7 @@ class _AgentSessionRow extends StatelessWidget {
       type: MaterialType.transparency,
       child: InkWell(
         onTap: onTap,
+        onLongPress: onLongPress,
         customBorder: Squircle.border(AppShape.md),
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
@@ -1178,10 +1220,8 @@ class IdentityBar extends ConsumerWidget {
     final colors = DshColors.of(context);
     final host = ref.watch(activeHostProvider);
     final name = ref.watch(hostNameProvider(host)) ?? (host.isLocal ? l10n.commonThisPhone : l10n.commonRemoteHost);
-    final view = watchHostStatus(ref, host);
-    final link = host.kind == HostKind.relay ? ref.watch(hostLinkStatusProvider(host)).value : null;
-    final path = link?.isConnected == true ? link?.network?.path ?? link?.path : null;
-    final statusLabel = path == null ? view.label : path.label;
+    final view = watchHostStatus(ref, host, showRelayPath: true);
+    final statusLabel = view.label;
     final tint = hostKindTint(host.kind);
     return Padding(
       // Same 10 / 20 grid as the rows above: the highlight's edge at 10, the
@@ -1317,7 +1357,7 @@ class _RoundButton extends StatelessWidget {
     if (hold != null) {
       button = GestureDetector(
         onLongPress: () {
-          unawaited(HapticFeedback.mediumImpact());
+          Feel.press();
           hold();
         },
         child: button,

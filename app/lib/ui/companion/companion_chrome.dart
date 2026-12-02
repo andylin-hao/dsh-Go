@@ -24,6 +24,10 @@ import '../theme/surfaces.dart';
 const companionEdge = 12.0;
 const _barHeight = 44.0;
 
+// Over her stage (companion_page.dart): every glass here but the log's close
+// button sits in one BackdropGroup and shares one backdrop read between them
+// (`grouped: true`). They never overlap one another, so it looks the same.
+
 /// Deep water behind her words and the input: reply text has to stay readable
 /// over a white apron and a bright midday sky alike.
 GlassStyle companionDeepGlass(BuildContext context) =>
@@ -31,15 +35,57 @@ GlassStyle companionDeepGlass(BuildContext context) =>
         .glass(GlassTier.sheet)
         .copyWith(fill: const Color(0xC40E2740), fallbackFill: const Color(0xF20E2740), blurSigma: 22, saturation: 1.3);
 
+/// The room's glass: everything over her (top bar, sheets, their cards) takes
+/// the water's blue instead of the app's grey, and floats without a heavy drop.
+DshSurfaces companionWaterSurfaces(DshSurfaces base) {
+  const deep = Color(0xFF0B2440);
+  const white = Color(0xFFFFFFFF);
+  return base.copyWith(
+    // Her other pages stand in the same water as her room.
+    backdropTop: const Color(0xFF15426B),
+    backdropBottom: const Color(0xFF071A30),
+    glowPrimary: const Color(0x332C8BD0),
+    glowSecondary: const Color(0x1F2AA198),
+    chrome: base.chrome.copyWith(
+      fill: const Color(0x8C123A63),
+      fallbackFill: const Color(0xF2123A63),
+      hairline: white.withValues(alpha: 0.12),
+      rim: white.withValues(alpha: 0.16),
+      shadows: const [BoxShadow(color: Color(0x2E000814), blurRadius: 18, offset: Offset(0, 6))],
+    ),
+    sheet: base.sheet.copyWith(
+      fill: deep.withValues(alpha: 0.9),
+      fallbackFill: deep,
+      hairline: white.withValues(alpha: 0.10),
+      rim: white.withValues(alpha: 0.14),
+    ),
+    card: base.card.copyWith(
+      fill: const Color(0x14A9D6FF),
+      fallbackFill: const Color(0xFF12304F),
+      hairline: white.withValues(alpha: 0.08),
+      rim: white.withValues(alpha: 0.08),
+    ),
+  );
+}
+
 /// What she's doing, for the line under her name.
 enum CompanionActivity { idle, listening, thinking, speaking, sleeping, away, snacking, playing, resting }
 
 class CompanionRoundButton extends StatelessWidget {
-  const CompanionRoundButton({super.key, required this.icon, required this.label, required this.onTap});
+  const CompanionRoundButton({
+    super.key,
+    required this.icon,
+    required this.label,
+    required this.onTap,
+    this.grouped = false,
+  });
 
   final IconData icon;
   final String label;
   final VoidCallback onTap;
+
+  /// In the room's top bar; not over the log, which has to blur the log.
+  final bool grouped;
 
   @override
   Widget build(BuildContext context) => Pressable(
@@ -47,6 +93,7 @@ class CompanionRoundButton extends StatelessWidget {
     semanticLabel: label,
     child: GlassSurface(
       tier: GlassTier.chrome,
+      grouped: grouped,
       circle: true,
       child: SizedBox.square(
         dimension: _barHeight,
@@ -55,6 +102,33 @@ class CompanionRoundButton extends StatelessWidget {
     ),
   );
 }
+
+/// What she's doing, in a word or two (her name plate, the full log's header).
+String companionActivityLabel(BuildContext context, CompanionActivity activity) {
+  final l10n = context.l10n;
+  return switch (activity) {
+    CompanionActivity.idle => l10n.companionStatusIdle,
+    CompanionActivity.listening => l10n.companionStatusListening,
+    CompanionActivity.thinking => l10n.companionStatusThinking,
+    CompanionActivity.speaking => l10n.companionStatusSpeaking,
+    CompanionActivity.sleeping => l10n.companionStatusSleeping,
+    CompanionActivity.away => l10n.companionStatusAway,
+    CompanionActivity.snacking => l10n.companionStatusSnacking,
+    CompanionActivity.playing => l10n.companionStatusPlaying,
+    CompanionActivity.resting => l10n.companionStatusResting,
+  };
+}
+
+/// The colour of the dot beside [companionActivityLabel].
+Color companionActivityDot(BuildContext context, CompanionActivity activity) => switch (activity) {
+  CompanionActivity.thinking || CompanionActivity.speaking => Theme.of(context).colorScheme.primary,
+  CompanionActivity.listening => const Color(0xFF7BE0B8),
+  CompanionActivity.sleeping || CompanionActivity.away => DshColors.of(context).textTertiary,
+  CompanionActivity.idle => const Color(0xFF9FD8F2),
+  CompanionActivity.snacking => const Color(0xFFF2D5AC),
+  CompanionActivity.playing => const Color(0xFFB4DFE8),
+  CompanionActivity.resting => const Color(0xFF6EB5A8),
+};
 
 /// Her name and what she's doing: the page's one quiet line of text.
 class CompanionNamePlate extends StatelessWidget {
@@ -65,34 +139,16 @@ class CompanionNamePlate extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final l10n = context.l10n;
     final theme = Theme.of(context);
     final colors = DshColors.of(context);
-    final status = switch (activity) {
-      CompanionActivity.idle => l10n.companionStatusIdle,
-      CompanionActivity.listening => l10n.companionStatusListening,
-      CompanionActivity.thinking => l10n.companionStatusThinking,
-      CompanionActivity.speaking => l10n.companionStatusSpeaking,
-      CompanionActivity.sleeping => l10n.companionStatusSleeping,
-      CompanionActivity.away => l10n.companionStatusAway,
-      CompanionActivity.snacking => l10n.companionStatusSnacking,
-      CompanionActivity.playing => l10n.companionStatusPlaying,
-      CompanionActivity.resting => l10n.companionStatusResting,
-    };
-    final dot = switch (activity) {
-      CompanionActivity.thinking || CompanionActivity.speaking => theme.colorScheme.primary,
-      CompanionActivity.listening => const Color(0xFF7BE0B8),
-      CompanionActivity.sleeping || CompanionActivity.away => colors.textTertiary,
-      CompanionActivity.idle => const Color(0xFF9FD8F2),
-      CompanionActivity.snacking => const Color(0xFFF2D5AC),
-      CompanionActivity.playing => const Color(0xFFB4DFE8),
-      CompanionActivity.resting => const Color(0xFF6EB5A8),
-    };
+    final status = companionActivityLabel(context, activity);
+    final dot = companionActivityDot(context, activity);
     return Semantics(
       label: '$name，$status',
       child: ExcludeSemantics(
         child: GlassSurface(
           tier: GlassTier.chrome,
+          grouped: true,
           stadium: true,
           child: SizedBox(
             height: _barHeight,
@@ -138,9 +194,10 @@ class CompanionNamePlate extends StatelessWidget {
 
 /// Fades in and rises a little; every floating piece of text uses this.
 class _Rise extends StatelessWidget {
-  const _Rise({required this.child});
+  const _Rise({required this.child, this.onFrame});
 
   final Widget? child;
+  final VoidCallback? onFrame;
 
   @override
   Widget build(BuildContext context) {
@@ -149,19 +206,31 @@ class _Rise extends StatelessWidget {
       duration: duration,
       curve: AppMotion.std,
       alignment: Alignment.bottomCenter,
+      onEnd: onFrame,
       child: AnimatedSwitcher(
         duration: duration,
         switchInCurve: AppMotion.enter,
         switchOutCurve: AppMotion.exit,
         layoutBuilder: (current, previous) =>
             Stack(alignment: Alignment.bottomCenter, children: [...previous, ?current]),
-        transitionBuilder: (child, animation) => FadeTransition(
-          opacity: animation,
-          child: SlideTransition(
-            position: Tween(begin: const Offset(0, 0.06), end: Offset.zero).animate(animation),
-            child: child,
-          ),
-        ),
+        transitionBuilder: (child, animation) {
+          final transition = FadeTransition(
+            opacity: animation,
+            child: SlideTransition(
+              position: Tween(begin: const Offset(0, 0.06), end: Offset.zero).animate(animation),
+              child: child,
+            ),
+          );
+          if (onFrame == null) return transition;
+          return AnimatedBuilder(
+            animation: animation,
+            child: transition,
+            builder: (_, child) {
+              onFrame!();
+              return child!;
+            },
+          );
+        },
         child: child ?? const SizedBox(key: ValueKey('nothing'), width: double.infinity),
       ),
     );
@@ -171,11 +240,23 @@ class _Rise extends StatelessWidget {
 /// What she says. Long replies scroll inside, newest at the bottom, and fade out
 /// at the top edge instead of being cut.
 class CompanionSpeech extends StatelessWidget {
-  const CompanionSpeech({super.key, this.text, this.thinking = false, this.error = false, this.onPullBack});
+  const CompanionSpeech({
+    super.key,
+    this.text,
+    this.thinking = false,
+    this.error = false,
+    this.onPullBack,
+    this.textKey,
+    this.onFrame,
+  });
 
   final String? text;
   final bool thinking;
   final bool error;
+  final Key? textKey;
+
+  /// Schedules a read after this frame's paint, including a scroll or fade.
+  final VoidCallback? onFrame;
 
   /// Pulling down past the top of what she just said: read further back.
   final VoidCallback? onPullBack;
@@ -192,9 +273,14 @@ class CompanionSpeech extends StatelessWidget {
         child: GlassSurface(
           tier: GlassTier.card,
           style: companionDeepGlass(context),
+          grouped: true,
           borderRadius: BorderRadius.circular(20),
           padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 15),
-          child: TypingIndicator(color: theme.colorScheme.onSurfaceVariant),
+          child: Builder(
+            builder: (context) => Visibility.of(context)
+                ? TypingIndicator(color: theme.colorScheme.onSurfaceVariant)
+                : const SizedBox.square(dimension: 20),
+          ),
         ),
       );
     } else if (words != null) {
@@ -207,6 +293,7 @@ class CompanionSpeech extends StatelessWidget {
           child: GlassSurface(
             tier: GlassTier.card,
             style: companionDeepGlass(context),
+            grouped: true,
             borderRadius: BorderRadius.circular(22),
             padding: const EdgeInsets.fromLTRB(18, 13, 18, 14),
             child: ConstrainedBox(
@@ -221,6 +308,7 @@ class CompanionSpeech extends StatelessWidget {
                 ).createShader(rect),
                 child: _PullBack(
                   onPull: onPullBack,
+                  onFrame: onFrame,
                   child: SingleChildScrollView(
                     reverse: true,
                     // Even a short line can be pulled on.
@@ -231,6 +319,7 @@ class CompanionSpeech extends StatelessWidget {
                       padding: const EdgeInsets.only(top: 6),
                       child: Text(
                         words,
+                        key: textKey,
                         style: theme.textTheme.bodyLarge?.copyWith(
                           height: 1.5,
                           color: error ? theme.colorScheme.error : theme.colorScheme.onSurface,
@@ -245,17 +334,18 @@ class CompanionSpeech extends StatelessWidget {
         ),
       );
     }
-    return _Rise(child: bubble);
+    return _Rise(onFrame: onFrame, child: bubble);
   }
 }
 
 /// A finger dragging past the oldest end of a reversed scroll view, far enough
 /// to mean it: [onPull], once per drag.
 class _PullBack extends StatefulWidget {
-  const _PullBack({required this.onPull, required this.child});
+  const _PullBack({required this.onPull, required this.child, this.onFrame});
 
   final VoidCallback? onPull;
   final Widget child;
+  final VoidCallback? onFrame;
 
   @override
   State<_PullBack> createState() => _PullBackState();
@@ -267,6 +357,7 @@ class _PullBackState extends State<_PullBack> {
   bool _fired = false;
 
   bool _onNotification(ScrollNotification notification) {
+    if (notification.depth == 0) widget.onFrame?.call();
     final pull = widget.onPull;
     if (pull == null) return false;
     switch (notification) {
@@ -291,8 +382,13 @@ class _PullBackState extends State<_PullBack> {
   }
 
   @override
-  Widget build(BuildContext context) =>
-      NotificationListener<ScrollNotification>(onNotification: _onNotification, child: widget.child);
+  Widget build(BuildContext context) => NotificationListener<ScrollMetricsNotification>(
+    onNotification: (notification) {
+      if (notification.depth == 0) widget.onFrame?.call();
+      return false;
+    },
+    child: NotificationListener<ScrollNotification>(onNotification: _onNotification, child: widget.child),
+  );
 }
 
 /// What the person just said, until she starts answering.
@@ -340,12 +436,15 @@ class CompanionMyLine extends StatelessWidget {
 /// A small pill floating over the input: a first-time hint, or something that
 /// needs the person elsewhere.
 class CompanionPill extends StatelessWidget {
-  const CompanionPill({super.key, required this.icon, required this.label, this.onTap, this.tone});
+  const CompanionPill({super.key, required this.icon, required this.label, this.onTap, this.tone, this.lines = 1});
 
   final IconData icon;
   final String label;
   final VoidCallback? onTap;
   final Color? tone;
+
+  /// How many lines [label] may take before it is cut short.
+  final int lines;
 
   @override
   Widget build(BuildContext context) {
@@ -353,6 +452,7 @@ class CompanionPill extends StatelessWidget {
     final pill = GlassSurface(
       tier: GlassTier.pill,
       style: companionDeepGlass(context),
+      grouped: true,
       stadium: true,
       padding: const EdgeInsets.fromLTRB(12, 8, 14, 8),
       child: Row(
@@ -361,7 +461,7 @@ class CompanionPill extends StatelessWidget {
           Icon(icon, size: 16, color: tone ?? theme.colorScheme.onSurfaceVariant),
           const SizedBox(width: 7),
           Flexible(
-            child: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis, style: theme.textTheme.labelLarge),
+            child: Text(label, maxLines: lines, overflow: TextOverflow.ellipsis, style: theme.textTheme.labelLarge),
           ),
         ],
       ),
@@ -464,6 +564,7 @@ class CompanionInvite extends StatelessWidget {
               child: GlassSurface(
                 tier: GlassTier.card,
                 style: companionDeepGlass(context),
+                grouped: true,
                 borderRadius: BorderRadius.circular(22),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
@@ -614,7 +715,11 @@ class CompanionComposer extends StatelessWidget {
     required this.onStop,
     required this.onVoice,
     this.onUserInput,
+    this.onCall,
   });
+
+  /// 语音通话 with her; null hides the key.
+  final VoidCallback? onCall;
 
   /// The person tapped into the field or typed: not text set by the page.
   final VoidCallback? onUserInput;
@@ -634,8 +739,12 @@ class CompanionComposer extends StatelessWidget {
   static const _keySize = 40.0;
   static const _keyInset = 6.0;
 
+  /// Text changes rebuild the composer, not her room.
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) =>
+      ListenableBuilder(listenable: input, builder: (context, _) => _buildComposer(context));
+
+  Widget _buildComposer(BuildContext context) {
     final l10n = context.l10n;
     final theme = Theme.of(context);
     final colors = DshColors.of(context);
@@ -673,6 +782,7 @@ class CompanionComposer extends StatelessWidget {
     return GlassSurface(
       tier: GlassTier.chrome,
       style: companionDeepGlass(context),
+      grouped: true,
       borderRadius: BorderRadius.circular(_keySize / 2 + _keyInset),
       child: Padding(
         padding: const EdgeInsets.fromLTRB(18, _keyInset, _keyInset, _keyInset),
@@ -708,6 +818,10 @@ class CompanionComposer extends StatelessWidget {
               ),
             ),
             const SizedBox(width: 8),
+            if (onCall != null && !hasText && !running) ...[
+              _ComposerKey(icon: AppIcons.call, label: l10n.speechCallTile, filled: false, onTap: onCall),
+              const SizedBox(width: 4),
+            ],
             AnimatedSwitcher(
               duration: AppMotion.of(context, AppMotion.quick),
               switchInCurve: AppMotion.enter,
@@ -824,6 +938,8 @@ class CompanionWelcome extends StatelessWidget {
     this.error,
     this.secondary,
     this.onSecondary,
+    this.tertiary,
+    this.onTertiary,
   });
 
   final String title;
@@ -835,6 +951,10 @@ class CompanionWelcome extends StatelessWidget {
   /// A quieter second way, under the button.
   final String? secondary;
   final VoidCallback? onSecondary;
+
+  /// One more way in under the others (创意工坊).
+  final String? tertiary;
+  final VoidCallback? onTertiary;
   final PetStateName state;
   final String? error;
 
@@ -903,6 +1023,15 @@ class CompanionWelcome extends StatelessWidget {
                         onPressed: onSecondary,
                         child: Text(label),
                       ),
+                    ),
+                  if (tertiary case final label? when !busy)
+                    TextButton(
+                      style: TextButton.styleFrom(
+                        foregroundColor: theme.colorScheme.onSurfaceVariant,
+                        shape: const StadiumBorder(),
+                      ),
+                      onPressed: onTertiary,
+                      child: Text(label),
                     ),
                   if (error != null) ...[
                     const SizedBox(height: 16),

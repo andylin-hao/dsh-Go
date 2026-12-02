@@ -138,5 +138,13 @@ void main() {
     expect(c.read(hostLinkStatusProvider(host)).value?.error?.kind, HostLinkErrorKind.dshNotFound);
     expect(c.read(agentsOnlyHostProvider(host))?.name, sampleSsh.name);
     expect(server.connects, hasLength(1), reason: 'the DSH connection was tried ${server.connects.length} times');
+
+    // Switching away to local and back to the same agents-only host must not dial SSH for DSH again.
+    c.read(activeHostProvider.notifier).select(HostRef.local);
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    c.read(activeHostProvider.notifier).select(host);
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    expect(c.read(agentsOnlyHostProvider(host))?.name, sampleSsh.name);
+    expect(server.connects, hasLength(1), reason: 'switching back should reuse remembered dshNotFound');
   });
 }

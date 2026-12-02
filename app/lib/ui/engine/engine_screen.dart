@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../runtime/runtime_bridge.dart';
 import '../../runtime/runtime_state.dart';
@@ -160,10 +161,12 @@ class EngineScreen extends ConsumerWidget {
             if (!missing)
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
-                child: TerminalCard(
-                  title: l10n.phoneEngineLogs,
-                  lines: ref.watch(localRuntimeLogsProvider),
-                  height: logHeight,
+                child: Consumer(
+                  builder: (context, ref, _) => TerminalCard(
+                    title: l10n.phoneEngineLogs,
+                    lines: ref.watch(localRuntimeLogsProvider),
+                    height: logHeight,
+                  ),
                 ),
               ),
             // Their home is 设置; the way in from here keeps the name.
@@ -396,6 +399,7 @@ class _ResetRow extends ConsumerWidget {
       builder: (_) => _ResetDialog(harmony: harmony),
     );
     if (keep == null || !context.mounted) return;
+    Feel.thud();
     if (harmony) return resetOnHarmony(context, ref, keep);
     final navigator = Navigator.of(context);
     final messenger = ScaffoldMessenger.maybeOf(context);

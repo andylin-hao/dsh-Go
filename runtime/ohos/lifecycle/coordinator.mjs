@@ -230,7 +230,7 @@ export class BoundaryCoordinator {
     await this.gate(meta.session.id, meta.signal);
     try {
       if (await this.flushSession(meta.session) !== true) throw fail('ERR_OHOS_LIFECYCLE_NO_CHECKPOINT', 'A durable session flush listener is required');
-      const events = await this.readEvents(meta.session.id, meta.callSeq, meta.callSeq + 1);
+      const events = await this.readEvents(meta.session.id, meta.callSeq, 1);
       const event = events[0];
       if (events.length !== 1 || event.type !== 'tool/call' || event.seq !== meta.callSeq
           || event.data.callId !== meta.block.id || event.data.name !== meta.block.name
@@ -413,7 +413,7 @@ export class BoundaryCoordinator {
   pause() {
     this.#check();
     this.#manualPaused = true; this.#admissionTarget = false;
-    return this.#pause();
+    return this.#pause().then(acknowledgedControlVersion => ({ ...this.status(), acknowledgedControlVersion }));
   }
   resume() {
     this.#check();
@@ -437,7 +437,7 @@ export class BoundaryCoordinator {
       await this.#record({ kind: 'pause', bootId: this.bootId, manualPaused });
       this.clock.pause();
       await this.#journal.flush();
-      return { ...this.status(), acknowledgedControlVersion: version };
+      return version;
     });
     this.#controlTail = work.catch(error => { this.#fault ??= error; });
     return work;
@@ -454,7 +454,6 @@ export class BoundaryCoordinator {
       if (version === this.#controlVersion) {
         this.clock.resume(); const gate = this.#gate; this.#gate = undefined; gate?.resolve();
       }
-      return this.status();
     });
     this.#controlTail = work.catch(error => { this.#fault ??= error; });
     return work;

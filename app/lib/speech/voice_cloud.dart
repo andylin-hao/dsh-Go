@@ -14,7 +14,9 @@ import 'package:http/http.dart' as http;
 import '../state/account_state.dart';
 import '../state/connection_state.dart';
 import '../state/settings_state.dart';
+import '../state/streaming_asr_model_state.dart';
 import '../state/voice_settings.dart';
+import '../voice/streaming_asr.dart';
 import 'deepseek_speech.dart';
 import 'speech_settings.dart';
 
@@ -179,9 +181,76 @@ class EngineVoiceCloud implements VoiceCloud {
   }
 }
 
+/// Local on-device Sherpa streaming ASR model used as a call recognizer when
+/// no cloud or engine recognizer is configured.
+class LocalStreamingVoiceCloud implements VoiceCloud {
+  LocalStreamingVoiceCloud(this._model);
+  final StreamingAsrModel _model;
+
+  @override
+  int get maxSeconds => 120;
+
+  @override
+  Future<String> transcribe(Uint8List wav) async {
+    final pcm = _wavPcm16(wav);
+    if (pcm.isEmpty) return '';
+    final asr = StreamingAsr();
+    final finals = <String>[];
+    var partial = '';
+    final sub = asr.events.listen((event) {
+      switch (event) {
+        case StreamingAsrFinal(:final text):
+          final trimmed = text.trim();
+          if (trimmed.isNotEmpty) finals.add(trimmed);
+          partial = '';
+        case StreamingAsrPartial(:final text):
+          partial = text.trim();
+      }
+    });
+    try {
+      await asr.start(_model);
+      const chunkBytes = 3200; // 100 ms of 16 kHz mono PCM16LE.
+      for (var offset = 0; offset < pcm.length; offset += chunkBytes) {
+        final end = offset + chunkBytes <= pcm.length ? offset + chunkBytes : pcm.length;
+        final len = (end - offset) & ~1;
+        if (len <= 0) continue;
+        await asr.feed(Uint8List.sublistView(pcm, offset, offset + len));
+      }
+      await asr.stop(finalize: true);
+    } on Object catch (error) {
+      throw DeepSeekSpeechError(DeepSeekSpeechFailure.busy, error.toString().split('\n').first);
+    } finally {
+      await sub.cancel();
+      await asr.dispose();
+    }
+    if (partial.isNotEmpty) finals.add(partial);
+    return finals.join(' ').trim();
+  }
+
+  static Uint8List _wavPcm16(Uint8List wav) {
+    if (wav.length <= 44) return Uint8List(0);
+    // Walk RIFF chunks to locate the `data` payload; fall back to 44-byte header.
+    if (wav[0] == 0x52 && wav[1] == 0x49 && wav[2] == 0x46 && wav[3] == 0x46) {
+      final view = ByteData.sublistView(wav);
+      var offset = 12;
+      while (offset + 8 <= wav.length) {
+        final id = String.fromCharCodes(wav, offset, offset + 4);
+        final size = view.getUint32(offset + 4, Endian.little);
+        final dataStart = offset + 8;
+        if (id == 'data') {
+          final end = dataStart + size <= wav.length ? dataStart + size : wav.length;
+          return Uint8List.sublistView(wav, dataStart, end);
+        }
+        offset = dataStart + size + (size.isOdd ? 1 : 0);
+      }
+    }
+    return Uint8List.sublistView(wav, 44);
+  }
+}
+
 /// The recognizer a 语音通话 uses: it needs one that takes a recording (the
 /// phone's own service can't). The chosen mode's first, then DeepSeek's, then
-/// the engine's voice model.
+/// the engine's voice model, then the on-device streaming model if installed.
 final callRecognizerProvider = Provider<Future<VoiceCloud?> Function()>((ref) {
   return () async {
     final mode = await ref.read(voiceSettingsProvider.notifier).ready();
@@ -198,10 +267,23 @@ final callRecognizerProvider = Provider<Future<VoiceCloud?> Function()>((ref) {
       return null;
     }
 
+    Future<VoiceCloud?> localStreaming() async {
+      try {
+        final store = await ref.read(streamingAsrModelStoreProvider.future);
+        final model = await store.installed();
+        if (model != null && !model.isSystem) return LocalStreamingVoiceCloud(model);
+      } catch (_) {
+        // No on-device streaming model installed.
+      }
+      return null;
+    }
+
     return switch (mode) {
-      VoiceMode.engine => await engine() ?? await cloud(VoiceMode.deepseek),
-      VoiceMode.cloud => await cloud(VoiceMode.cloud) ?? await cloud(VoiceMode.deepseek) ?? await engine(),
-      VoiceMode.auto || VoiceMode.deepseek || VoiceMode.system => await cloud(VoiceMode.deepseek) ?? await engine(),
+      VoiceMode.engine => await engine() ?? await cloud(VoiceMode.deepseek) ?? await localStreaming(),
+      VoiceMode.cloud =>
+        await cloud(VoiceMode.cloud) ?? await cloud(VoiceMode.deepseek) ?? await engine() ?? await localStreaming(),
+      VoiceMode.auto || VoiceMode.deepseek || VoiceMode.system =>
+        await cloud(VoiceMode.deepseek) ?? await engine() ?? await localStreaming(),
     };
   };
 });

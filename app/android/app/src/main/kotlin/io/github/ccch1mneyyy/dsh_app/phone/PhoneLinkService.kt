@@ -14,13 +14,15 @@ import android.util.Log
 import io.github.ccch1mneyyy.dsh_app.MainActivity
 import io.github.ccch1mneyyy.dsh_app.R
 import io.github.ccch1mneyyy.dsh_app.i18n.AppStrings
+import io.github.ccch1mneyyy.dsh_app.runtime.DshService
 
 /**
  * Keeps the process, and with it Dart's dsh-go-link connections to computers, up while any
  * computer may use the phone (docs/design/remote-agents.md). Without it Android freezes the app in
  * the background (seen on a vivo with Android 16 within seconds): the link stops answering and the
- * agent's call fails. With the local engine running DshService does this too; this one covers
- * phones that only link with computers. Not sticky: without Dart there is no link to keep.
+ * agent's call fails. When [DshService] is already in the foreground it keeps the process alive on
+ * its own, so this service stands down to avoid showing two persistent notifications at once, and
+ * steps back in if [DshService] stops while a computer is still linked.
  */
 class PhoneLinkService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
@@ -33,6 +35,13 @@ class PhoneLinkService : Service() {
                 startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
             } else {
                 startForeground(NOTIFICATION_ID, n)
+            }
+            if (!shouldRun(wanted, DshService.isRunning)) {
+                running = false
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) stopForeground(STOP_FOREGROUND_REMOVE)
+                else @Suppress("DEPRECATION") stopForeground(true)
+                stopSelf(startId)
+                return START_NOT_STICKY
             }
             running = true
         } catch (e: Exception) {
@@ -55,11 +64,24 @@ class PhoneLinkService : Service() {
         @Volatile var running = false
             private set
 
-        /** Starts or stops the service to match [on]; does nothing when it already matches. */
+        @Volatile private var wanted = false
+
+        /** Only run our own foreground notification when a computer is linked and [DshService] isn't already keeping the process up. */
+        internal fun shouldRun(linkWanted: Boolean, localServiceRunning: Boolean): Boolean =
+            linkWanted && !localServiceRunning
+
+        /** Records whether computers need background keepalive ([on]) and reconciles with [DshService]. */
         fun ensure(context: Context, on: Boolean): Boolean {
-            if (on == running) return running
+            wanted = on
+            return reconcile(context)
+        }
+
+        /** Starts or stops the service to match [wanted] and [DshService.isRunning]. */
+        fun reconcile(context: Context): Boolean {
+            val need = shouldRun(wanted, DshService.isRunning)
+            if (need == running) return running
             try {
-                if (on) {
+                if (need) {
                     context.startForegroundService(Intent(context, PhoneLinkService::class.java))
                     running = true
                 } else {
@@ -68,7 +90,7 @@ class PhoneLinkService : Service() {
                 }
             } catch (e: Exception) {
                 // Background start refused (a vendor policy): the link still works while the app is open.
-                Log.w("DshPhoneLink", "link service ${if (on) "start" else "stop"} refused", e)
+                Log.w("DshPhoneLink", "link service ${if (need) "start" else "stop"} refused", e)
                 running = false
             }
             return running

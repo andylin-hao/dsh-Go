@@ -1,8 +1,11 @@
-// 自定义壁纸：用户选的一张图片，铺在首页、对话和抽屉后面。文件在 App 私有目录
+// 自定义壁纸：用户选的一张图片或一段视频，铺在首页、对话和抽屉后面。文件在 App 私有目录
 // （`<support>/wallpaper/`），设置存在 shared_preferences 的 `wallpaper_custom`（一条 JSON）。
 //
 // 取景（缩放 + 位置）按屏幕比例存成相对值，换屏幕尺寸、横竖屏都还对得上；模糊一份，
-// 提亮（浅色）和压暗（深色）各一份。
+// 提亮（浅色）和压暗（深色）各一份。「自动保证文字清晰」可以关掉，关掉后画面完全按这三个值来。
+// 动图记下是动图，可以选择播放还是只用第一帧。视频（MP4，鸿蒙上没有）导入时存下第一帧
+// （poster）：烘焙、取景都用它，播放时视频循环铺在上面（lib/wallpaper/wallpaper_video.dart）；
+// 有声音的视频按 [CustomWallpaper.volume] 放，默认 0（不出声）。
 
 import 'dart:convert';
 import 'dart:io';
@@ -25,11 +28,20 @@ class CustomWallpaper {
     this.blur = defaultBlur,
     this.lighten = defaultLighten,
     this.dim = defaultDim,
+    this.guard = true,
+    this.animated = false,
+    this.play = true,
     this.on = true,
+    this.poster,
+    this.audio = false,
+    this.volume = 0,
   });
 
-  /// Files over this are refused (the system picker's budget, too).
+  /// Pictures over this are refused (the system picker's budget for photos, too).
   static const maxBytes = 15 * 1024 * 1024;
+
+  /// Clips over this are refused.
+  static const maxVideoBytes = 30 * 1024 * 1024;
 
   /// The closest it zooms in: a fifth of the picture across the screen.
   static const maxZoom = 5.0;
@@ -61,12 +73,41 @@ class CustomWallpaper {
   final double blur;
 
   /// 0–1: the page's own colour laid over the picture, in light mode ([lighten]) and in dark
-  /// mode ([dim]). Text keeps its contrast whatever these say ([WallpaperLook]).
+  /// mode ([dim]). With [guard], text keeps its contrast whatever these say ([WallpaperLook]).
   final double lighten;
   final double dim;
 
+  /// The picture is calmed wherever text would lose contrast, and faint text colours move for
+  /// it. Off: [blur], [lighten] and [dim] are all that happens to it; at 0, the picture itself.
+  final bool guard;
+
+  /// More than one frame (a GIF, an animated WebP or PNG), as read on import.
+  final bool animated;
+
+  /// An [animated] picture plays; off, its first frame.
+  final bool play;
+
   /// In use. Off: the default backdrop, with this one kept to switch back to.
   final bool on;
+
+  /// A clip's first frame, saved on import (a PNG): it stands for the clip in every bake, and
+  /// shows until the clip plays. Null: [path] is a picture.
+  final String? poster;
+
+  /// A clip with a sound track, as read on import.
+  final bool audio;
+
+  /// 0–1: how loud a clip's sound plays (with the ringer on). 0, the default: silent.
+  final double volume;
+
+  /// [path] is a clip (it loops, [play] permitting).
+  bool get video => poster != null;
+
+  /// The picture decoded for bakes and the editor: a clip's poster, else the picture itself.
+  String get still => poster ?? path;
+
+  /// The files this wallpaper keeps.
+  List<String> get files => [path, ?poster];
 
   /// [lighten] or [dim], for a page in [brightness].
   double toneFor(Brightness brightness) => brightness == Brightness.dark ? dim : lighten;
@@ -99,7 +140,10 @@ class CustomWallpaper {
     double? blur,
     double? lighten,
     double? dim,
+    bool? guard,
+    bool? play,
     bool? on,
+    double? volume,
   }) => CustomWallpaper(
     path: path,
     width: width,
@@ -111,16 +155,43 @@ class CustomWallpaper {
     blur: blur ?? this.blur,
     lighten: lighten ?? this.lighten,
     dim: dim ?? this.dim,
+    guard: guard ?? this.guard,
+    animated: animated,
+    play: play ?? this.play,
     on: on ?? this.on,
+    poster: poster,
+    audio: audio,
+    volume: volume ?? this.volume,
   );
 
   /// [tone] as the value for [brightness].
   CustomWallpaper withTone(Brightness brightness, double tone) =>
       brightness == Brightness.dark ? copyWith(dim: tone) : copyWith(lighten: tone);
 
-  /// A new picture in place of this one: how it sits starts over, the look is kept.
-  CustomWallpaper replacedBy({required String path, required int width, required int height, int? edge}) =>
-      CustomWallpaper(path: path, width: width, height: height, edge: edge, blur: blur, lighten: lighten, dim: dim);
+  /// A new picture in place of this one: how it sits starts over, the look is kept; a clip's
+  /// sound starts silent again (another clip may be far louder).
+  CustomWallpaper replacedBy({
+    required String path,
+    required int width,
+    required int height,
+    int? edge,
+    bool animated = false,
+    String? poster,
+    bool audio = false,
+  }) => CustomWallpaper(
+    path: path,
+    width: width,
+    height: height,
+    edge: edge,
+    blur: blur,
+    lighten: lighten,
+    dim: dim,
+    guard: guard,
+    animated: animated,
+    play: play,
+    poster: poster,
+    audio: audio,
+  );
 
   Map<String, Object?> toJson() => {
     'path': path,
@@ -133,7 +204,13 @@ class CustomWallpaper {
     'blur': blur,
     'lighten': lighten,
     'dim': dim,
+    'guard': guard,
+    'animated': animated,
+    'play': play,
     'on': on,
+    'poster': ?poster,
+    if (audio) 'audio': true,
+    if (volume != 0) 'volume': volume,
   };
 
   static CustomWallpaper? fromJson(Object? raw) {
@@ -147,6 +224,7 @@ class CustomWallpaper {
     double unit(Object? v, double fallback, {double lo = 0, double hi = 1}) =>
         v is num && v.isFinite ? v.toDouble().clamp(lo, hi) : fallback;
     final edge = raw['edge'];
+    final poster = raw['poster'];
     return CustomWallpaper(
       path: path,
       width: width,
@@ -158,7 +236,13 @@ class CustomWallpaper {
       blur: unit(raw['blur'], defaultBlur),
       lighten: unit(raw['lighten'], defaultLighten),
       dim: unit(raw['dim'], defaultDim),
+      guard: raw['guard'] != false,
+      animated: raw['animated'] == true,
+      play: raw['play'] != false,
       on: raw['on'] != false,
+      poster: poster is String && poster.isNotEmpty ? poster : null,
+      audio: raw['audio'] == true,
+      volume: unit(raw['volume'], 0),
     );
   }
 
@@ -176,7 +260,7 @@ class CustomWallpaper {
         json = relocated;
       }
       final wallpaper = fromJson(json);
-      if (wallpaper == null || !File(wallpaper.path).existsSync()) return null;
+      if (wallpaper == null || !wallpaper.files.every((f) => File(f).existsSync())) return null;
       if (paths != null) {
         final saved = jsonEncode(await paths.encodeOwned(wallpaper.toJson(), 'wallpaper'));
         if (saved != raw) {
@@ -193,12 +277,12 @@ class CustomWallpaper {
     }
   }
 
-  static Future<void> save(CustomWallpaper wallpaper) async {
+  static Future<bool> save(CustomWallpaper wallpaper) async {
     final prefs = await SharedPreferences.getInstance();
     final json = ContainerPaths.enabled
         ? await (await ContainerPaths.load()).encodeOwned(wallpaper.toJson(), 'wallpaper')
         : wallpaper.toJson();
-    await prefs.setString(prefsKey, jsonEncode(json));
+    return prefs.setString(prefsKey, jsonEncode(json));
   }
 
   @override
@@ -214,8 +298,32 @@ class CustomWallpaper {
       other.blur == blur &&
       other.lighten == lighten &&
       other.dim == dim &&
-      other.on == on;
+      other.guard == guard &&
+      other.animated == animated &&
+      other.play == play &&
+      other.on == on &&
+      other.poster == poster &&
+      other.audio == audio &&
+      other.volume == volume;
 
   @override
-  int get hashCode => Object.hash(path, width, height, edge, zoom, alignX, alignY, blur, lighten, dim, on);
+  int get hashCode => Object.hash(
+    path,
+    width,
+    height,
+    edge,
+    zoom,
+    alignX,
+    alignY,
+    blur,
+    lighten,
+    dim,
+    guard,
+    animated,
+    play,
+    on,
+    poster,
+    audio,
+    volume,
+  );
 }

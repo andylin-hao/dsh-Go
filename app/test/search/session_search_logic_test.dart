@@ -143,6 +143,17 @@ void main() {
       expect(ids(r.archived), ['a1']);
     });
 
+    test('different paths with the same folder label stay hidden across sections', () {
+      final date = DateTime(2026, 10, 20);
+      final view = deriveSessionSearchResults(
+        query: 'project',
+        sessions: [searchSession('a', 'first', date, cwd: '/home/project/')],
+        archived: [searchSession('b', 'second', date, cwd: r'C:\work\project')],
+      );
+      expect(view.showFolders, isFalse);
+      expect(view.isEmpty, isTrue);
+    });
+
     test('the folder matches only when the sessions span several folders', () {
       final one = deriveSessionSearchResults(query: 'workspace', sessions: sessions);
       expect(one.isEmpty, isTrue);
@@ -206,7 +217,7 @@ void main() {
       () => SearchSessions(sampleSearchSessions(), sampleArchivedSessions()),
     );
 
-    ProviderContainer containerWith(FakeContentSearch? backend) {
+    ProviderContainer containerWith(SessionContentSearch? backend) {
       final container = ProviderContainer(
         overrides: [sessionContentSearchProvider.overrideWithValue(backend), sessionsOverride],
       );
@@ -510,6 +521,92 @@ void main() {
       await tester.pump(Duration.zero); // Riverpod's own refresh tick
     });
 
+    for (final timely in [true, false]) {
+      testWidgets('a slow successful Host keeps its page when the corpus finishes in time: $timely', (tester) async {
+        final hostReady = Completer<void>();
+        final corpusReady = Completer<void>();
+        final carrier = FakePluginCarrier()
+          ..handlers['session/search'] = (_) async {
+            await hostReady.future;
+            return {
+              'items': [
+                {'sessionId': 's1', 'snippet': 'Host'},
+              ],
+            };
+          };
+        final client = DshClient.withCarrier(carrier);
+        addTearDown(client.close);
+        var corpusCalls = 0;
+        final c = containerWith(
+          HostContentSearch(
+            client,
+            fallbackSearch: (_) async {
+              corpusCalls++;
+              await corpusReady.future;
+              return (items: <ContentHit>[(sessionId: 's2', snippet: 'corpus')], hasMore: false);
+            },
+          ),
+        );
+        type(c, '公园');
+        await tester.pump(SessionSearchController.debounce);
+        const remaining = Duration(seconds: 1);
+        await tester.pump(SessionSearchController.timeout - remaining);
+        hostReady.complete();
+        await tester.pump();
+        expect(corpusCalls, 1);
+        if (timely) {
+          corpusReady.complete();
+          await tester.pump();
+        }
+        await tester.pump(remaining);
+        final page = c.read(sessionSearchProvider);
+        expect(page.content, ContentSearchStatus.ready);
+        expect(page.hits.map((h) => h.sessionId), timely ? ['s1', 's2'] : ['s1']);
+        if (!timely) {
+          corpusReady.complete();
+          await tester.pump();
+          expect(c.read(sessionSearchProvider).hits, page.hits);
+        }
+      });
+    }
+
+    for (final end in ['deadline', 'new query', 'dispose']) {
+      testWidgets('a Host answer after $end starts no optional projection reads', (tester) async {
+        final lateHost = Completer<void>();
+        final carrier = FakePluginCarrier()
+          ..handlers['session/search'] = (_) async {
+            await lateHost.future;
+            return {'items': []};
+          };
+        final client = DshClient.withCarrier(carrier);
+        addTearDown(client.close);
+        var corpusCalls = 0;
+        final backend = HostContentSearch(
+          client,
+          fallbackSearch: (_) async {
+            corpusCalls++;
+            return null;
+          },
+        );
+        final c = ProviderContainer(overrides: [sessionContentSearchProvider.overrideWithValue(backend)]);
+        c.listen(sessionSearchProvider, (_, _) {});
+        if (end != 'dispose') addTearDown(c.dispose);
+        type(c, '公园');
+        await tester.pump(SessionSearchController.debounce);
+        switch (end) {
+          case 'deadline':
+            await tester.pump(SessionSearchController.timeout);
+          case 'new query':
+            type(c, '');
+          case 'dispose':
+            c.dispose();
+        }
+        lateHost.complete();
+        await tester.pump();
+        expect(corpusCalls, 0);
+      });
+    }
+
     testWidgets('a Host that never answers times out into a failure', (tester) async {
       final backend = FakeContentSearch()..gate = Completer<void>();
       final c = containerWith(backend);
@@ -569,5 +666,238 @@ void main() {
     expect(searchDateLabel(DateTime(2026, 10, 23, 23, 59), searchNow), '昨天');
     expect(searchDateLabel(DateTime(2026, 10, 3), searchNow), '10月3日');
     expect(searchDateLabel(DateTime(2025, 12, 30), searchNow), '2025/12/30');
+  });
+
+  // TZ=America/New_York flutter test test/search/session_search_logic_test.dart
+  test('date labels keep yesterday and earlier days distinct across daylight-saving changes', () {
+    for (final (now, yesterday, earlier, label) in [
+      (DateTime(2026, 3, 9, 12), DateTime(2026, 3, 8, 9, 5), DateTime(2026, 3, 7, 9, 5), '3月7日'),
+      (DateTime(2026, 11, 2, 12), DateTime(2026, 11, 1, 9, 5), DateTime(2026, 10, 31, 9, 5), '10月31日'),
+    ]) {
+      expect(searchDateLabel(yesterday.toUtc(), now), '昨天');
+      expect(searchDateLabel(earlier.toUtc(), now), label);
+      expect(searchDateLabel(DateTime(now.year, now.month, now.day, 9, 5), now), '09:05');
+      expect(searchDateLabel(DateTime(now.year, now.month, now.day + 1, 9, 5), now), '09:05');
+    }
+  });
+
+  group('supplementing successful Host search for Han substrings', () {
+    late List<ContentHit> hostHits;
+    late bool hostMore;
+    late int rpcCalls;
+    late int corpusCalls;
+    late FallbackContentSearch corpusSearch;
+    late HostContentSearch search;
+    ContentHit hit(String id) => (sessionId: id, snippet: 'corpus $id');
+
+    setUp(() {
+      hostHits = [(sessionId: 'token', snippet: 'Host snippet')];
+      hostMore = false;
+      rpcCalls = 0;
+      corpusCalls = 0;
+      corpusSearch = (_) async => (items: [hit('token'), hit('substring')], hasMore: false);
+      final carrier = FakePluginCarrier()
+        ..handlers['session/search'] = (_) {
+          rpcCalls++;
+          return {
+            'items': [
+              for (final h in hostHits) {'sessionId': h.sessionId, 'snippet': h.snippet},
+            ],
+            'hasMore': hostMore,
+          };
+        };
+      final client = DshClient.withCarrier(carrier);
+      addTearDown(client.close);
+      search = HostContentSearch(
+        client,
+        fallbackSearch: (query) {
+          corpusCalls++;
+          return corpusSearch(query);
+        },
+      );
+    });
+
+    test('fills an empty page and keeps a partial page’s rank and snippets', () async {
+      hostHits = [];
+      final empty = await search.search('测试');
+      expect(empty.items, [hit('token'), hit('substring')]);
+      hostHits = [(sessionId: 'first', snippet: 'first Host hit'), (sessionId: 'token', snippet: 'Host snippet')];
+      final partial = await search.search('公园');
+      expect(partial.items, [...hostHits, hit('substring')]);
+      expect(partial.hasMore, isFalse);
+    });
+
+    test('mixed queries include supplementary Han; other scripts use only the Host', () async {
+      for (final query in ['hello', 'かな', '한글', '😀', '']) {
+        expect((await search.search(query)).items, hostHits);
+      }
+      expect(corpusCalls, 0);
+      expect((await search.search('x𠀀5')).items, [...hostHits, hit('substring')]);
+    });
+
+    test('a full page or a Host continuation needs no additional search', () async {
+      hostMore = true;
+      expect((await search.search('公园')).hasMore, isTrue);
+      hostMore = false;
+      hostHits = List.generate(20, (i) => hit('h$i'));
+      final page = await search.search('公园');
+      expect(page.items, hostHits);
+      expect(page.hasMore, isFalse);
+      expect(corpusCalls, 0);
+    });
+
+    test('limits distinct sessions and keeps evidence of more matches', () async {
+      final matches = List.generate(20, (i) => hit('c$i'));
+      corpusSearch = (_) async => (items: matches, hasMore: false);
+      final capped = await search.search('公园');
+      expect(capped.items, [...hostHits, ...matches.take(19)]);
+      expect(capped.hasMore, isTrue);
+      hostHits = [matches.first];
+      expect((await search.search('公园')).hasMore, isFalse);
+      corpusSearch = (_) async => (items: matches, hasMore: true);
+      expect((await search.search('公园')).hasMore, isTrue);
+    });
+
+    test('an unavailable corpus keeps the successful page and permits the next Host RPC', () async {
+      corpusSearch = (_) async => throw searchDisabled;
+      expect((await search.search('公园')).items, hostHits);
+      corpusSearch = (_) async => null;
+      expect((await search.search('公园')).items, hostHits);
+      expect(rpcCalls, 2);
+      expect(corpusCalls, 2);
+    });
+  });
+
+  group('user-message and turn-outline corpus search', () {
+    test('extracts full first prompt, turn outline and human inbox while ignoring nested strings', () {
+      const checkpointJson = r'''
+{
+  "version": 7,
+  "record": {
+    "identity": {"formatVersion": 4, "createdAt": 1700000000000},
+    "rows": {
+      "contextTimeline": {
+        "ver": 1,
+        "seq": 20,
+        "val": {"note": "string containing \"turnOutline\": {\"val\": {\"turns\": []}}"}
+      },
+      "titleInput": {
+        "ver": 3,
+        "seq": 20,
+        "val": {
+          "first": {
+            "seq": 4,
+            "text": "帮我排查一下为什么正常模式启动会卡死在健康检查阶段，并且切换安全模式又能恢复"
+          },
+          "count": 2,
+          "lastSeq": 15
+        }
+      },
+      "turnOutline": {
+        "ver": 2,
+        "seq": 20,
+        "val": {
+          "turns": [
+            {
+              "turn": 1,
+              "seq": 4,
+              "prompt": "帮我排查一下为什么正常模式启动会卡死在…",
+              "response": "已定位到 PID 残留导致的门禁死锁。"
+            },
+            {
+              "turn": 2,
+              "seq": 14,
+              "prompt": "顺便加上回归测试",
+              "response": "已补充启动探针测试。"
+            }
+          ],
+          "draft": ""
+        }
+      },
+      "inbox": {
+        "ver": 1,
+        "seq": 20,
+        "val": {
+          "next-turn": [
+            {
+              "id": "m1",
+              "role": "user",
+              "source": {"kind": "user"},
+              "content": [{"type": "text", "text": "排队中的追问消息"}]
+            },
+            {
+              "id": "m2",
+              "role": "user",
+              "source": {"kind": "runtime-context"},
+              "content": [{"type": "text", "text": "系统注入的上下文不应被当成用户提问"}]
+            }
+          ],
+          "next-step": []
+        }
+      }
+    }
+  }
+}
+''';
+      final corpus = extractCheckpointJsonSearchCorpus(checkpointJson);
+      expect(corpus.userMessages, ['排队中的追问消息', '顺便加上回归测试', '帮我排查一下为什么正常模式启动会卡死在健康检查阶段，并且切换安全模式又能恢复']);
+      expect(corpus.assistantPreviews, ['已补充启动探针测试。', '已定位到 PID 残留导致的门禁死锁。']);
+    });
+
+    test('a repeated word can still match across user and assistant messages', () {
+      final session = searchSession('s', 'title', DateTime(2026, 10, 20));
+      final corpus = {
+        's': const SessionSearchCorpusEntry(userMessages: ['word'], assistantPreviews: ['word']),
+      };
+      expect(searchSessionCorpus('word word', [session], corpus).items.single.sessionId, 's');
+    });
+
+    test('matches CJK substrings, multi-turn user terms, and ranks user messages above reply previews', () {
+      final s1 = searchSession('s1', '日常杂谈 A', DateTime(2026, 10, 20));
+      final s2 = searchSession('s2', '日常杂谈 B', DateTime(2026, 10, 22));
+      final s3 = searchSession('s3', '日常杂谈 C', DateTime(2026, 10, 24));
+      final corpus = <String, SessionSearchCorpusEntry>{
+        // s1: single user message has both terms (tier 0)
+        's1': const SessionSearchCorpusEntry(userMessages: ['我想用 Shizuku 调用安卓 Shell 自动化命令']),
+        // s2: terms split across two user messages in the same session (tier 1)
+        's2': const SessionSearchCorpusEntry(userMessages: ['能不能接上 Shizuku', '再跑一条 Shell 命令']),
+        // s3: only the assistant preview has the terms (tier 2)
+        's3': const SessionSearchCorpusEntry(
+          userMessages: ['帮我看看怎么改'],
+          assistantPreviews: ['可以通过 Shizuku 执行 Shell 脚本。'],
+        ),
+      };
+      final page = searchSessionCorpus('shizuku shell', [s3, s2, s1], corpus);
+      expect(page.items.map((h) => h.sessionId), ['s1', 's2', 's3']);
+      expect(page.items.first.snippet, contains('Shizuku'));
+      expect(page.hasMore, isFalse);
+    });
+
+    testWidgets('HostContentSearch falls back to user corpus when Host SQLite index is disabled', (tester) async {
+      var rpcCalls = 0;
+      final carrier = FakePluginCarrier()
+        ..handlers['session/search'] = (_) {
+          rpcCalls++;
+          throw searchDisabled;
+        };
+      final client = DshClient.withCarrier(carrier);
+      addTearDown(client.close);
+
+      final hostSearch = HostContentSearch(
+        client,
+        fallbackSearch: (query) async =>
+            (items: <ContentHit>[(sessionId: 's4', snippet: '用户提问里包含 $query 的完整句子')], hasMore: false),
+      );
+
+      final first = await hostSearch.search('健康检查');
+      expect(rpcCalls, 1);
+      expect(first.items.single.sessionId, 's4');
+      expect(hostSearch.knownUnsupported, isFalse);
+
+      // Subsequent searches skip the disabled RPC and use the fallback directly.
+      final second = await hostSearch.search('启动卡死');
+      expect(rpcCalls, 1);
+      expect(second.items.single.snippet, contains('启动卡死'));
+    });
   });
 }

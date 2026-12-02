@@ -229,5 +229,27 @@
       }
     }
   },
-  "agentsOnlyNewSession": "新建智能体对话"
+  "agentsOnlyNewSession": "新建智能体对话",
+  "agentsFileTooLarge": "附件太大（单文件上限 8 MB，总计上限 10 MB）",
+  "agentsImagesAttached": "已附 {count} 张图片",
+  "@agentsImagesAttached": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "agentsScrollToBottom": "滑到底部",
+  "agentsConfigTitle": "模型与会话选项",
+  "agentsModel": "模型",
+  "agentsConfigEmpty": "当前智能体未提供可切换的模型或选项",
+  "agentsToolPermission": "工具权限",
+  "agentsToolPermissionRequestReview": "每次询问",
+  "agentsToolPermissionRequestReviewDesc": "改文件、跑命令和联网前先询问",
+  "agentsToolPermissionSandbox": "沙盒内自动",
+  "agentsToolPermissionSandboxDesc": "沙盒内自动执行，出沙盒再询问",
+  "agentsToolPermissionAlwaysProceed": "总是允许",
+  "agentsToolPermissionAlwaysProceedDesc": "自动放行工具请求（拒绝规则仍生效）",
+  "agentsToolPermissionStrict": "严格模式",
+  "agentsToolPermissionStrictDesc": "所有非只读操作一律先询问"
 }

@@ -101,6 +101,8 @@ object Proto {
     // Optional local summary only; independent of image delivery.
     const val LOCAL_VISUAL = "localVisual"
     const val AFTER_LOCAL_VISUAL = "afterLocalVisual"
+    /** Opt-in: the App runs the shared waiter instead of the peer's fixed post-action sleep. */
+    const val RUNTIME_WAIT = "runtimeWait"
     const val AFTER_VISUAL = "afterVisual"
     const val VISUAL_CHANGE = "visualChange"
     const val COORDINATE_SCOPE_VERSION = "coordinateScopeVersion"
@@ -112,6 +114,9 @@ object Proto {
     const val COORDINATE_OBSERVATION = "coordinateObservation"
     const val COORDINATE_WIDTH = "coordinateWidth"
     const val COORDINATE_HEIGHT = "coordinateHeight"
+    // Response-only same-request native tree captured before coordinate injection.
+    const val COORDINATE_BEFORE = "coordinateBefore"
+    const val COORDINATE_BEFORE_VERSION = "coordinateBeforeVersion"
     const val OP_COORDINATE = "coordinate"
     const val GESTURE = "gesture"
     const val X = "x"
@@ -166,6 +171,7 @@ object Proto {
     // parallel element arrays (index i ↔ element id i+1)
     const val A_ROLE = "role"
     const val A_LABEL = "label"
+    const val A_INPUT_LABEL = "inputLabel"
     const val A_VIEW_ID = "viewId"
     const val A_STATES = "states"       // states joined by \u0001
     const val A_FLAGS = "flags"         // bit0 password, 1 secret, 2 editable, 3 clickable,
