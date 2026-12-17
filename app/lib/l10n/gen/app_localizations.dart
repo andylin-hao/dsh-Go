@@ -27858,6 +27858,18 @@ abstract class L10n {
   /// **'我的技能'**
   String get phoneSkillsTabMine;
 
+  /// No description provided for @phoneSkillsTabRules.
+  ///
+  /// In zh, this message translates to:
+  /// **'应用规则 {count}'**
+  String phoneSkillsTabRules(int count);
+
+  /// No description provided for @phoneSkillsTabRulesNone.
+  ///
+  /// In zh, this message translates to:
+  /// **'应用规则'**
+  String get phoneSkillsTabRulesNone;
+
   /// No description provided for @phoneSkillsTabDrafts.
   ///
   /// In zh, this message translates to:
@@ -27875,6 +27887,42 @@ abstract class L10n {
   /// In zh, this message translates to:
   /// **'还没有学会的技能。手机操控办成一件事后，DSH 会起草一份，等你收下。'**
   String get phoneSkillsEmpty;
+
+  /// No description provided for @phoneSkillsRulesEmpty.
+  ///
+  /// In zh, this message translates to:
+  /// **'还没有保存的应用规则。弹窗拦截、深链入口和避坑提示会显示在这里。'**
+  String get phoneSkillsRulesEmpty;
+
+  /// No description provided for @phoneSkillsRulesFootnote.
+  ///
+  /// In zh, this message translates to:
+  /// **'常见的安全弹窗（如跳过广告、暂不更新）已内置拦截；智能体为特定应用补充的规则会列在这里，可随时删除。'**
+  String get phoneSkillsRulesFootnote;
+
+  /// No description provided for @phoneSkillRulePopupGuard.
+  ///
+  /// In zh, this message translates to:
+  /// **'弹窗拦截'**
+  String get phoneSkillRulePopupGuard;
+
+  /// No description provided for @phoneSkillRuleShortcut.
+  ///
+  /// In zh, this message translates to:
+  /// **'快捷入口'**
+  String get phoneSkillRuleShortcut;
+
+  /// No description provided for @phoneSkillRuleQuirk.
+  ///
+  /// In zh, this message translates to:
+  /// **'避坑提示'**
+  String get phoneSkillRuleQuirk;
+
+  /// No description provided for @phoneSkillRuleDelete.
+  ///
+  /// In zh, this message translates to:
+  /// **'删除规则'**
+  String get phoneSkillRuleDelete;
 
   /// No description provided for @phoneSkillsDraftsEmpty.
   ///

@@ -32,7 +32,7 @@ class PhoneSkillsPage extends ConsumerStatefulWidget {
   ConsumerState<PhoneSkillsPage> createState() => _PhoneSkillsPageState();
 }
 
-enum _Tab { mine, drafts }
+enum _Tab { mine, rules, drafts }
 
 class _PhoneSkillsPageState extends ConsumerState<PhoneSkillsPage> {
   late _Tab _tab = widget.drafts ? _Tab.drafts : _Tab.mine;
@@ -85,6 +85,10 @@ class _PhoneSkillsPageState extends ConsumerState<PhoneSkillsPage> {
               segments: [
                 PillSegment(_Tab.mine, l10n.phoneSkillsTabMine),
                 PillSegment(
+                  _Tab.rules,
+                  data.appRuleCount == 0 ? l10n.phoneSkillsTabRulesNone : l10n.phoneSkillsTabRules(data.appRuleCount),
+                ),
+                PillSegment(
                   _Tab.drafts,
                   data.drafts.isEmpty ? l10n.phoneSkillsTabDraftsNone : l10n.phoneSkillsTabDrafts(data.drafts.length),
                 ),
@@ -92,7 +96,12 @@ class _PhoneSkillsPageState extends ConsumerState<PhoneSkillsPage> {
             ),
           ),
           const SizedBox(height: 16),
-          if (_tab == _Tab.mine) ..._mine(data) else ..._drafts(data),
+          if (_tab == _Tab.mine)
+            ..._mine(data)
+          else if (_tab == _Tab.rules)
+            ..._rules(data)
+          else
+            ..._drafts(data),
         ],
       ],
     );
@@ -130,6 +139,24 @@ class _PhoneSkillsPageState extends ConsumerState<PhoneSkillsPage> {
     ];
   }
 
+  List<Widget> _rules(PhoneSkillListing data) {
+    final l10n = context.l10n;
+    final profiles = data.appProfiles.where((p) => p.ruleCount > 0).toList();
+    if (profiles.isEmpty) {
+      return [
+        PageFootnote(l10n.phoneSkillsRulesEmpty),
+        PageFootnote(l10n.phoneSkillsRulesFootnote),
+      ];
+    }
+    return [
+      for (final (i, profile) in profiles.indexed) ...[
+        if (i > 0) const SizedBox(height: 16),
+        _AppRuleCard(profile: profile),
+      ],
+      PageFootnote(l10n.phoneSkillsRulesFootnote),
+    ];
+  }
+
   List<Widget> _drafts(PhoneSkillListing data) {
     final hidden = ref.watch(hiddenSkillDraftsProvider);
     final drafts = [...data.drafts.where((d) => !hidden.contains(d.id))]
@@ -163,6 +190,82 @@ class _PhoneSkillsPageState extends ConsumerState<PhoneSkillsPage> {
     } on PhoneSkillException catch (e) {
       if (mounted) showBriefNotice(context, skillErrorText(context, e));
     }
+  }
+}
+
+class _AppRuleCard extends ConsumerWidget {
+  const _AppRuleCard({required this.profile});
+
+  final PhoneAppProfile profile;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final l10n = context.l10n;
+    final info = ref.watch(phoneAppInfoProvider(profile.packageName)).value?[profile.packageName];
+    final title = info != null && info.label.isNotEmpty ? '${info.label} (${profile.packageName})' : profile.packageName;
+
+    Future<void> remove({required String kind, String? key, String? text, String? desc, String? viewId}) async {
+      try {
+        await ref.read(phoneSkillsProvider.notifier).deleteAppRule(
+          profile.packageName,
+          kind: kind,
+          key: key,
+          text: text,
+          desc: desc,
+          viewId: viewId,
+        );
+      } on PhoneSkillException catch (e) {
+        if (context.mounted) showBriefNotice(context, skillErrorText(context, e));
+      }
+    }
+
+    return ListPageCard(
+      title: title,
+      children: [
+        for (final guard in profile.popupGuards)
+          ListPageRow(
+            icon: AppIcons.blocked,
+            title: guard.displayLabel,
+            subtitle: [
+              l10n.phoneSkillRulePopupGuard,
+              if (guard.viewId != null) guard.viewId!,
+              if (guard.desc != null && guard.desc != guard.displayLabel) guard.desc!,
+            ].join(' · '),
+            subtitleMaxLines: 2,
+            trailing: IconButton(
+              tooltip: l10n.phoneSkillRuleDelete,
+              icon: const Icon(AppIcons.delete, size: 20),
+              onPressed: () => unawaited(
+                remove(kind: 'popup_guard', text: guard.text, desc: guard.desc, viewId: guard.viewId),
+              ),
+            ),
+          ),
+        for (final shortcut in profile.shortcuts)
+          ListPageRow(
+            icon: AppIcons.link,
+            title: shortcut.description.isNotEmpty ? shortcut.description : shortcut.name,
+            subtitle: '${l10n.phoneSkillRuleShortcut} · ${shortcut.url}',
+            subtitleMaxLines: 2,
+            trailing: IconButton(
+              tooltip: l10n.phoneSkillRuleDelete,
+              icon: const Icon(AppIcons.delete, size: 20),
+              onPressed: () => unawaited(remove(kind: 'shortcut', key: shortcut.name)),
+            ),
+          ),
+        for (final quirk in profile.quirks)
+          ListPageRow(
+            icon: AppIcons.info,
+            title: quirk,
+            titleMaxLines: 3,
+            subtitle: l10n.phoneSkillRuleQuirk,
+            trailing: IconButton(
+              tooltip: l10n.phoneSkillRuleDelete,
+              icon: const Icon(AppIcons.delete, size: 20),
+              onPressed: () => unawaited(remove(kind: 'quirk', key: quirk)),
+            ),
+          ),
+      ],
+    );
   }
 }
 

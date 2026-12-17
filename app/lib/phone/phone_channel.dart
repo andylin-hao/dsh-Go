@@ -1342,8 +1342,14 @@ class PhoneChannel {
       .map(PhoneStatus.fromMap);
 
   late final Stream<PhoneSkillEvent> skillEvents = _pushes
-      .where((map) => map['type'] == 'skillDraft' || map['type'] == 'skillOutcome')
-      .map((map) => map['type'] == 'skillDraft' ? PhoneSkillDraftEvent.fromMap(map) : PhoneSkillOutcomeEvent.fromMap(map));
+      .where((map) => map['type'] == 'skillDraft' || map['type'] == 'skillOutcome' || map['type'] == 'skillChanged')
+      .map(
+        (map) => switch (map['type']) {
+          'skillDraft' => PhoneSkillDraftEvent.fromMap(map),
+          'skillChanged' => const PhoneSkillChangedEvent(),
+          _ => PhoneSkillOutcomeEvent.fromMap(map),
+        },
+      );
 
   Future<PhoneStatus> status() async {
     try {
@@ -1439,6 +1445,22 @@ class PhoneChannel {
   Future<PhoneSkill> restoreSkill(String name) => _skill('skills.restore', PhoneSkill.fromMap, {'name': name});
 
   Future<void> deleteSkill(String name) => _skill<void>('skills.delete', (_) {}, {'name': name});
+
+  Future<void> deleteAppRule(
+    String packageName, {
+    String? kind,
+    String? key,
+    String? text,
+    String? desc,
+    String? viewId,
+  }) => _skill<void>('skills.deleteAppRule', (_) {}, {
+    'app': packageName,
+    'kind': ?kind,
+    'key': ?key,
+    'text': ?text,
+    'desc': ?desc,
+    'view_id': ?viewId,
+  });
 
   Future<T> _skill<T>(String method, T Function(SkillWireMap) parse, [Map<String, Object?>? args]) async {
     try {

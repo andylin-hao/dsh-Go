@@ -53,6 +53,12 @@ interface PhoneEnv {
     /** Synchronous projection only: the original plan is transient and must not be retained. */
     fun recordPlanRun(owner: PhoneTasks.Owner, plan: PhonePlan, result: PhonePlanResult,
                       traceStart: Int?, traceEnd: Int?) {}
+    /** Fast in-memory single-line hint of available skills/shortcuts for [packageName], or null. */
+    fun appSkillHint(packageName: String): String? = null
+    /** Non-destructive popup dismiss selector for [frame] during skill replay, or null. */
+    fun matchPopupGuard(frame: RuntimeFrame): PlanSelector.Literal? = null
+    /** Optional one-line hint reminding a remote agent to save a reusable procedure when eligible. */
+    fun remoteLearningHint(owner: PhoneTasks.Owner, tool: String, packageName: String?, usedSkill: Boolean): String? = null
 }
 
 /**
@@ -120,6 +126,7 @@ class PhoneCore(
         val targetSensitive: Boolean? = null,
         val inputLabel: String? = null,
         val inputPackage: String? = null,
+        val skillContext: SkillContext? = null,
     )
 
     /** One invocation's plan; MAIN system launches are refreshed after resource admission. */
@@ -403,11 +410,22 @@ class PhoneCore(
             noteRefusal(name, out.decision, owner)
             interjections = tasks.drainInterjections()
         }
-        val text = if (name == PhoneToolCatalog.RUN && out.planResult != null) modelPlanText(out.planResult, interjections) else buildString {
+        val pkg = out.screen?.packageName ?: out.openedPackage
+        val learningHint = if (!out.error && owner != null) {
+            env.remoteLearningHint(owner, name, pkg, usedSkill = name == PhoneToolCatalog.RUN && out.skillContext != null)
+        } else null
+        val text = if (name == PhoneToolCatalog.RUN && out.planResult != null) {
+            modelPlanText(out.planResult, interjections, out.skillContext)
+        } else buildString {
             // l10n:keep agent tool result
             for (line in interjections) append("用户插话：「").append(line).append("」\n\n")
             append(out.text)
             out.screen?.let { if (out.text.isNotEmpty()) append("\n\n"); append(it.text) }
+            if (!out.error && (name == PhoneToolCatalog.OPEN || name == PhoneToolCatalog.SCREEN)) {
+                val hint = pkg?.let(env::appSkillHint)?.takeIf { it.isNotBlank() }
+                if (hint != null) append("\n\n").append(hint)
+            }
+            if (!learningHint.isNullOrBlank()) append("\n\n").append(learningHint)
         }
         val image = out.screen?.image
         return ToolOutput(text, out.error, image, if (image != null) out.screen.imageMime else null).also {
@@ -419,13 +437,14 @@ class PhoneCore(
     }
 
     // l10n:keep agent tool result
-    private fun modelPlanText(result: PhonePlanResult, interjections: List<String>): String {
+    private fun modelPlanText(result: PhonePlanResult, interjections: List<String>, skill: SkillContext? = null): String {
         val message = buildString {
             for (line in interjections) append("用户插话：「").append(line).append("」\n")
             if (result.outcome != PlanOutcome.DONE) append(result.message.orEmpty())
         }.trimEnd()
         if (result.outcome == PlanOutcome.DONE) return buildString {
-            append("完成 ${result.steps.size} 步")
+            if (skill != null) append("技能「${skill.display}」完成 ${result.steps.size} 步")
+            else append("完成 ${result.steps.size} 步")
             if (message.isNotEmpty()) append('\n').append(message)
             result.screen?.let { append("\n\n").append(it) }
         }
@@ -436,6 +455,21 @@ class PhoneCore(
         if (stopped != null) payload["step"] = "第${stopped.step}步 ${stopped.action}：" +
             if (stopped.completed) result.outcome.wire else "已开始但未获回执，可能已有部分效果，不要自动重试"
         else result.stoppedAt?.let { payload["step"] = "第${it}步：尚未取得执行结果" }
+        if (skill != null) {
+            payload["skill"] = skill.name
+            val stopIdx = ((result.stoppedAt ?: (result.steps.size + 1)) - 1).coerceIn(0, skill.stepSummaries.size)
+            payload["completed_steps"] = skill.stepSummaries.take(stopIdx)
+            if (stopIdx < skill.stepSummaries.size) {
+                payload["remaining_steps"] = skill.stepSummaries.drop(stopIdx)
+            }
+            if (skill.appsChanged) payload["app_version_changed"] = true
+            skill.pitfalls?.let { payload["pitfalls"] = it }
+            payload["recovery_hint"] = if (skill.appsChanged) {
+                "应用版本已变化，前 ${stopIdx} 步已完成，请基于当前 screen 接管完成剩余步骤；若流程变更，完成后可用 memory(op='save_procedure') 修复技能。"
+            } else {
+                "前 ${stopIdx} 步已完成，请直接基于当前 screen 接管完成剩余步骤（不要重复已完成步骤）；若遇新弹窗可补充 save_app_rule。"
+            }
+        }
         return Json.write(payload)
     }
 
@@ -840,7 +874,9 @@ class PhoneCore(
                     targetSensitive = out.targetSensitive, inputLabel = out.inputLabel.takeIf { readRefused == null && inputReadable && !sensitiveResult })
             }
         }
-        val result = PhoneInterpreter(host, { state -> latestProgress = state; progress?.invoke(state) }).run(plan, ::remaining, legacy).let { raw ->
+        val guardMatcher = if (!legacy && plan.skillContext?.allowPopupGuards == true) env::matchPopupGuard else null
+        val result = PhoneInterpreter(host, { state -> latestProgress = state; progress?.invoke(state) })
+            .run(plan, ::remaining, legacy, popupGuard = guardMatcher).let { raw ->
             val policy = env.policies()
             val inputReadable = latestShown?.secure != true && readRefusal(latestShown, policy) == null &&
                 safety.checkReadSources(policy, inputSources) == null
@@ -876,7 +912,8 @@ class PhoneCore(
             return Out(reason, error = result.outcome != PlanOutcome.DONE, screen = latestShown, decision = result.outcome.wire, planResult = result)
         }
         return Out("", error = result.outcome != PlanOutcome.DONE,
-            summary = "本地计划（${result.steps.size} 步）", decision = result.outcome.wire, planResult = result) // l10n:keep
+            summary = plan.skillContext?.let { "技能：${it.display}（${result.steps.size} 步）" } ?: "本地计划（${result.steps.size} 步）",
+            decision = result.outcome.wire, planResult = result, skillContext = plan.skillContext) // l10n:keep
     }
 
     private fun androidShell(a: Args, scope: SerialWorker.Scope, owner: PhoneTasks.Owner): Out {

@@ -38,7 +38,7 @@ internal object PhoneSkillPlanResolver {
                                 if (current) ready.settle(result) else ready.closeWithoutAccounting()
                             }
                         })
-                        val plan = ready.plan.attachInvocation(invocation)
+                        val plan = ready.plan.attachInvocation(invocation).attachSkillContext(ready.skillContext())
                         // Binding remains necessary after the waiting caller has gone away.
                         onPrepared?.invoke(plan)
                         Either.Right(plan)

@@ -15918,6 +15918,14 @@ class L10nEn extends L10n {
   String get phoneSkillsTabMine => 'My skills';
 
   @override
+  String phoneSkillsTabRules(int count) {
+    return 'App rules $count';
+  }
+
+  @override
+  String get phoneSkillsTabRulesNone => 'App rules';
+
+  @override
   String phoneSkillsTabDrafts(int count) {
     return 'To review $count';
   }
@@ -15928,6 +15936,26 @@ class L10nEn extends L10n {
   @override
   String get phoneSkillsEmpty =>
       'No skills yet. When phone control gets something done, DSH drafts a skill for you to accept.';
+
+  @override
+  String get phoneSkillsRulesEmpty =>
+      'No app rules saved yet. Popup guards, deep-link shortcuts, and app quirks will show up here.';
+
+  @override
+  String get phoneSkillsRulesFootnote =>
+      'Common safe dismissals (such as Skip or Not now) are built in. Custom per-app rules saved by agents appear here and can be removed anytime.';
+
+  @override
+  String get phoneSkillRulePopupGuard => 'Popup guard';
+
+  @override
+  String get phoneSkillRuleShortcut => 'Shortcut';
+
+  @override
+  String get phoneSkillRuleQuirk => 'App quirk';
+
+  @override
+  String get phoneSkillRuleDelete => 'Delete rule';
 
   @override
   String get phoneSkillsDraftsEmpty => 'Nothing to review';

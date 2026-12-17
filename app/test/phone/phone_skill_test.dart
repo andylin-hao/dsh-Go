@@ -148,4 +148,39 @@ void main() {
     await statusSubscription.cancel();
     expect(native.listening, isFalse);
   });
+
+  test('parses appProfiles in listing and emits PhoneSkillChangedEvent', () async {
+    final listing = PhoneSkillListing.fromMap({
+      'learn': true,
+      'skills': const <Object?>[],
+      'drafts': const <Object?>[],
+      'legacy': const <Object?>[],
+      'archived': const <Object?>[],
+      'appProfiles': [
+        {
+          'package': 'tv.danmaku.bili',
+          'popup_guards': [
+            {'text': '暂不更新', 'label': '跳过更新'},
+          ],
+          'shortcuts': [
+            {'name': 'search', 'url': 'bilibili://search', 'description': '搜索'},
+          ],
+          'quirks': ['启动可能有开屏广告'],
+          'updated_at': 12345,
+        },
+      ],
+    });
+    expect(listing.appProfiles.single.packageName, 'tv.danmaku.bili');
+    expect(listing.appRuleCount, 3);
+    expect(listing.appProfiles.single.popupGuards.single.displayLabel, '跳过更新');
+
+    final native = FakePhoneNative()..install();
+    final events = <PhoneSkillEvent>[];
+    final sub = PhoneChannel().skillEvents.listen(events.add);
+    await pumpEventQueue(times: 1);
+    native.pushSkill({'type': 'skillChanged'});
+    await pumpEventQueue(times: 1);
+    expect(events.single, isA<PhoneSkillChangedEvent>());
+    await sub.cancel();
+  });
 }

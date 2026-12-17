@@ -8,10 +8,16 @@ internal class PhoneInterpreter(
     private val host: RuntimeHost,
     private val progress: (RuntimeProgress) -> Unit = {},
 ) {
-    fun run(plan: PhonePlan, remainingMs: () -> Long, legacy: Boolean = false): PhonePlanResult {
+    fun run(
+        plan: PhonePlan,
+        remainingMs: () -> Long,
+        legacy: Boolean = false,
+        popupGuard: ((RuntimeFrame) -> PlanSelector.Literal?)? = null,
+    ): PhonePlanResult {
         var frame: RuntimeFrame? = null
         var frameCurrent = false
         var currentStep = 1
+        var dismissedPopups = 0
         val results = mutableListOf<PlanStepResult>()
         var message: String? = null
         fun checkpoint() = progress(RuntimeProgress(currentStep, frame?.snapshot?.text, results.toList()))
@@ -124,7 +130,36 @@ internal class PhoneInterpreter(
                 }
                 var target: ScreenElement? = null
                 if (!legacy && selector != null) {
-                    when (val found = PhoneSelector.resolve(selector, frame!!.formatted)) {
+                    var found = PhoneSelector.resolve(selector, frame!!.formatted)
+                    // When a compiled skill hits NOT_FOUND, check safe Layer 1 popup guards once (max 2 per run)
+                    // so unexpected splash ads or update nags don't derail a valid procedure.
+                    if (found is SelectorResolution.NotFound && popupGuard != null && dismissedPopups < 2) {
+                        val currentFrame = frame
+                        val guardSelector = popupGuard(currentFrame)
+                        if (guardSelector != null) {
+                            val guardMatch = PhoneSelector.resolve(guardSelector, currentFrame.formatted)
+                            if (guardMatch is SelectorResolution.Found) {
+                                dismissedPopups++
+                                val guardWait = RuntimeWait(remainingMs, 3_000L, null)
+                                val guardDispatch = host.dispatch(
+                                    PlanAction.Tap(guardMatch.resolved),
+                                    currentFrame,
+                                    guardMatch.element,
+                                    guardWait,
+                                )
+                                if (guardDispatch.outcome == PlanOutcome.DONE) {
+                                    val refreshed = guardDispatch.frame ?: host.observe().frame
+                                    frame = refreshed
+                                    frameCurrent = refreshed != null
+                                    if (refreshed != null) {
+                                        rememberOcr(refreshed)
+                                        found = PhoneSelector.resolve(selector, refreshed.formatted)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    when (found) {
                         is SelectorResolution.Found -> { target = found.element; resolved = found.resolved }
                         SelectorResolution.NotFound -> {
                             record(item.bindMs + host.nowMs() - started, skipped = step.optional)

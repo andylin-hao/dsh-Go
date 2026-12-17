@@ -35,6 +35,9 @@ import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillDrafts
 import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillDrafter
 import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillProblem
 import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillRuns
+import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneAppMemoryStore
+import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneRemoteMemory
+import io.github.ccch1mneyyy.dsh_app.phone.skills.RemoteTaskMemoryTracker
 import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillService
 import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneTaskTrace
 import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillPlanResolver
@@ -208,16 +211,66 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
                                   onPrepared: (PhonePlan) -> Unit): Either<String, PhonePlan> =
         resolvePlanSkillOnWorker(name, params, owner, onPrepared)
 
+    private val appMemory = PhoneAppMemoryStore(File(app.filesDir, "phone-skills"))
+    private val remoteMemoryTracker = RemoteTaskMemoryTracker()
+    @Volatile private var appSkillHints: Map<String, String> = emptyMap()
+
+    override fun appSkillHint(packageName: String): String? = appSkillHints[packageName]
+
+    override fun matchPopupGuard(frame: io.github.ccch1mneyyy.dsh_app.phone.runtime.RuntimeFrame) =
+        appMemory.matchPopupGuard(frame)
+
+    override fun remoteLearningHint(
+        owner: PhoneTasks.Owner,
+        tool: String,
+        packageName: String?,
+        usedSkill: Boolean,
+    ): String? {
+        if (tasks.activeOrigin() == null) return null
+        return remoteMemoryTracker.recordAction(
+            owner = owner,
+            tool = tool,
+            packageName = packageName,
+            usedSkill = usedSkill,
+            learnsSkills = learnsSkills(),
+            ownPackage = app.packageName,
+        )
+    }
+
+    private fun refreshAppSkillHints() {
+        RuntimeController.get(app).phoneSkills(null) { store ->
+            PhoneAppMemoryStore.buildHints(store.list().skills, appMemory.list())
+        }.whenComplete { hints, failure ->
+            if (failure == null && hints != null) appSkillHints = hints
+        }
+    }
+
     private fun resolvePlanSkillOnWorker(name: String, params: Map<String, Any?>, owner: PhoneTasks.Owner,
                                          onPrepared: ((PhonePlan) -> Unit)?): Either<String, PhonePlan> {
         val runtime = RuntimeController.get(app)
         val origin = runtime.capturePhoneSkillOrigin()
-            ?: return Either.Left("当前运行时不可用，未开始技能回放。") // l10n:keep agent not-started result
+        // Remote computer agents (tasks.activeOrigin() != null) can execute saved skills from Android
+        // private storage even when the local PRoot DSH runtime is not running.
+        if (origin == null && tasks.activeOrigin() == null) {
+            return Either.Left("当前运行时不可用，未开始技能回放。") // l10n:keep agent not-started result
+        }
         val worker = object : PhoneSkillPlanResolver.Worker {
             override fun prepare(work: (io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillStore) -> Either<String, PhonePlan>) =
                 runtime.phoneSkills(origin, work)
             override fun complete(work: (Boolean) -> Unit) {
-                runtime.completePhoneSkill(origin, work)
+                if (origin != null) {
+                    runtime.completePhoneSkill(origin) { current ->
+                        work(current)
+                        if (current) refreshAppSkillHints()
+                    }
+                } else {
+                    runtime.phoneSkills(null) {
+                        work(true)
+                        PhoneAppMemoryStore.buildHints(it.list().skills, appMemory.list())
+                    }.whenComplete { hints, failure ->
+                        if (failure == null && hints != null) appSkillHints = hints
+                    }
+                }
             }
         }
         return PhoneSkillPlanResolver.resolve(name, params, owner, skillRuns, worker,
@@ -263,8 +316,27 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         } })
 
     /** Agents on computers, through dsh-go-link (Dart relays the link): the legacy record, the agent as owner. */
-    val remote = RemotePhoneSessions({ name, args, origin -> sessions.run(sessions.admit(null, origin), name, args) }, SERVER_VERSION) {
+    val remote = RemotePhoneSessions({ name, args, origin ->
+        if (name == PhoneRemoteMemory.TOOL_NAME) {
+            handleRemoteMemory(args)
+        } else {
+            sessions.run(sessions.admit(null, origin), name, args)
+        }
+    }, SERVER_VERSION) {
         tasks.endIfOwner(it)
+    }
+
+    private fun handleRemoteMemory(args: Map<String, Any?>): ToolOutput = try {
+        RuntimeController.get(app).phoneSkills(null) { store ->
+            PhoneRemoteMemory.handle(args, store, appMemory, system::currentSkillApps) {
+                if (args["op"] == "save_procedure") remoteMemoryTracker.markSaved(tasks.activeOwner())
+                appSkillHints = PhoneAppMemoryStore.buildHints(store.list().skills, appMemory.list())
+                publishSkillEvent(mapOf("type" to "skillChanged"))
+            }
+        }.get()
+    } catch (e: Exception) {
+        val cause = (e as? java.util.concurrent.ExecutionException)?.cause ?: e
+        ToolOutput(Json.write(mapOf("error" to (cause.message ?: cause.javaClass.simpleName))), isError = true)
     }
     private val bridge = PhoneBridge(server, { line -> logger(line) }, { call ->
         if (call.name == DiagnosticsTool.NAME) PhoneCallWork({ call.run() })
@@ -464,6 +536,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         ticker.scheduleWithFixedDelay({ tick() }, 2, 2, TimeUnit.SECONDS)
         // The app's start: a force stop took the accessibility service out of the settings.
         cleanupIo.execute { taskJournal.load(); emitStatus() }
+        refreshAppSkillHints()
         ticker.execute(::keep)
     }
 
@@ -961,8 +1034,33 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         val args = raw as? Map<*, *> ?: if (raw == null) emptyMap<String, Any?>() else {
             done(mapOf("error" to "invalid", "detail" to "arguments")); return
         }
-        RuntimeController.get(app).phoneSkills(null) { learnedSkills.ui(method, args, it) }
-            .whenComplete { value, failure -> done(if (failure == null) value else skillError(failure)) }
+        RuntimeController.get(app).phoneSkills(null) { store ->
+            val res = when (method) {
+                "skills.deleteAppRule" -> {
+                    val pkg = (args["app"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: throw PhoneSkillProblem("invalid", "app")
+                    appMemory.removeRule(
+                        packageName = pkg,
+                        kind = args["kind"] as? String,
+                        key = args["key"] as? String,
+                        text = args["text"] as? String,
+                        desc = args["desc"] as? String,
+                        viewId = args["view_id"] as? String,
+                    )
+                    appSkillHints = PhoneAppMemoryStore.buildHints(store.list().skills, appMemory.list())
+                    emptyMap<String, Any?>()
+                }
+                else -> {
+                    val r = learnedSkills.ui(method, args, store)
+                    if (method == "skills.list") r + ("appProfiles" to appMemory.list().map { it.toMap() })
+                    else r
+                }
+            }
+            if (method in setOf("skills.accept", "skills.save", "skills.setEnabled", "skills.restore", "skills.delete")) {
+                appSkillHints = PhoneAppMemoryStore.buildHints(store.list().skills, appMemory.list())
+            }
+            res
+        }.whenComplete { value, failure -> done(if (failure == null) value else skillError(failure)) }
     }
 
     private fun prepareSkillRpc(call: McpServer.Dispatch.Skills): () -> String {
@@ -989,6 +1087,9 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
                 } else null
                 runtime.phoneSkills(origin) {
                     val result = learnedSkills.engine(call.params, it, epoch, drained)
+                    if (op == "finish" || op == "offer") {
+                        appSkillHints = PhoneAppMemoryStore.buildHints(it.list().skills, appMemory.list())
+                    }
                     if (op == "catalog") result + ("control" to isEnabled()) else result
                 }.get()
             } catch (e: Exception) { skillError(e) }

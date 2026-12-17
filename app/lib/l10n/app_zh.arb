@@ -8666,6 +8666,15 @@
   "phoneSkillsLearnHint": "手机操控办成的事会起草成技能，你收下才会用",
   "phoneSkillsLearnOffHint": "关着时不再起草新技能，已收下的照常用",
   "phoneSkillsTabMine": "我的技能",
+  "phoneSkillsTabRules": "应用规则 {count}",
+  "@phoneSkillsTabRules": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "phoneSkillsTabRulesNone": "应用规则",
   "phoneSkillsTabDrafts": "待确认 {count}",
   "@phoneSkillsTabDrafts": {
     "placeholders": {
@@ -8676,6 +8685,12 @@
   },
   "phoneSkillsTabDraftsNone": "待确认",
   "phoneSkillsEmpty": "还没有学会的技能。手机操控办成一件事后，DSH 会起草一份，等你收下。",
+  "phoneSkillsRulesEmpty": "还没有保存的应用规则。弹窗拦截、深链入口和避坑提示会显示在这里。",
+  "phoneSkillsRulesFootnote": "常见的安全弹窗（如跳过广告、暂不更新）已内置拦截；智能体为特定应用补充的规则会列在这里，可随时删除。",
+  "phoneSkillRulePopupGuard": "弹窗拦截",
+  "phoneSkillRuleShortcut": "快捷入口",
+  "phoneSkillRuleQuirk": "避坑提示",
+  "phoneSkillRuleDelete": "删除规则",
   "phoneSkillsDraftsEmpty": "没有要确认的草稿",
   "phoneSkillsFootnote": "技能是给 DSH 看的做事说明：下次做同类的事，它会先读一遍再动手。用得越多，它越熟练。",
   "phoneSkillStateActive": "常用 · 用了 {uses} 次",

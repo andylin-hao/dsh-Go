@@ -53,6 +53,17 @@ class PhoneSkillsController extends AsyncNotifier<PhoneSkillListing> {
 
   Future<void> delete(String name) => _then(_channel.deleteSkill(name));
 
+  Future<void> deleteAppRule(
+    String packageName, {
+    String? kind,
+    String? key,
+    String? text,
+    String? desc,
+    String? viewId,
+  }) => _then(
+    _channel.deleteAppRule(packageName, kind: kind, key: key, text: text, desc: desc, viewId: viewId),
+  );
+
   Future<T> _then<T>(Future<T> action) async {
     final result = await action;
     await reload();

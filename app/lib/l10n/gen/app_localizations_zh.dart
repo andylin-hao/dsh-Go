@@ -15070,6 +15070,14 @@ class L10nZh extends L10n {
   String get phoneSkillsTabMine => '我的技能';
 
   @override
+  String phoneSkillsTabRules(int count) {
+    return '应用规则 $count';
+  }
+
+  @override
+  String get phoneSkillsTabRulesNone => '应用规则';
+
+  @override
   String phoneSkillsTabDrafts(int count) {
     return '待确认 $count';
   }
@@ -15079,6 +15087,24 @@ class L10nZh extends L10n {
 
   @override
   String get phoneSkillsEmpty => '还没有学会的技能。手机操控办成一件事后，DSH 会起草一份，等你收下。';
+
+  @override
+  String get phoneSkillsRulesEmpty => '还没有保存的应用规则。弹窗拦截、深链入口和避坑提示会显示在这里。';
+
+  @override
+  String get phoneSkillsRulesFootnote => '常见的安全弹窗（如跳过广告、暂不更新）已内置拦截；智能体为特定应用补充的规则会列在这里，可随时删除。';
+
+  @override
+  String get phoneSkillRulePopupGuard => '弹窗拦截';
+
+  @override
+  String get phoneSkillRuleShortcut => '快捷入口';
+
+  @override
+  String get phoneSkillRuleQuirk => '避坑提示';
+
+  @override
+  String get phoneSkillRuleDelete => '删除规则';
 
   @override
   String get phoneSkillsDraftsEmpty => '没有要确认的草稿';

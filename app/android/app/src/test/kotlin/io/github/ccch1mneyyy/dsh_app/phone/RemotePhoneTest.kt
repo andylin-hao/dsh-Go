@@ -239,8 +239,11 @@ class RemotePhoneTest {
 
     @Test fun theCatalogForAgentsIsTheFixedOneWithInstructions() {
         val c = RemotePhoneSessions.catalog("1")
-        assertEquals(PhoneToolCatalog.listJson(), c["tools"])
+        assertEquals(RemotePhoneSessions.tools(), c["tools"])
+        val names = (c["tools"] as List<*>).map { (it as Map<*, *>)["name"] }
+        assertTrue(names.contains("memory"))
         assertTrue((c["instructions"] as String).contains("handoff"))
+        assertTrue((c["instructions"] as String).contains("memory"))
         assertEquals(mapOf("name" to "dsh-app-phone", "version" to "1"), c["serverInfo"])
     }
 

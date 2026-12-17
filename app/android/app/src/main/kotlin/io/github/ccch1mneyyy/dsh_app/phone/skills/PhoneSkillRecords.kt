@@ -41,6 +41,9 @@ internal data class PhoneSkillSaved(
     val body get() = document.render(status.state, source, from)
     // An outcome may promote a skill while another turn is using the same approved instructions.
     val readFingerprint get() = skillContentFingerprint(document.render("trial", "learned", null), script)
+    fun scriptParameterNames(): List<String> = (script?.get("parameters") as? List<*>)
+        ?.mapNotNull { (it as? Map<*, *>)?.get("name") as? String }
+        .orEmpty()
     fun targetSnapshot() = PhoneSkillBase(document.name, body, skillContentFingerprint(body, script))
     fun toMap(detail: Boolean = true): Map<String, Any?> = buildMap {
         put("name", document.name); put("display", document.display); put("description", document.description)

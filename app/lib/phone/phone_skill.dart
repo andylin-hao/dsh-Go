@@ -203,22 +203,74 @@ class PhoneLegacySkill {
   final String name, path;
 }
 
+class PhonePopupGuard {
+  PhonePopupGuard.fromMap(SkillWireMap map)
+    : text = map['text'] as String?,
+      desc = map['desc'] as String?,
+      viewId = map['view_id'] as String?,
+      label = map['label'] as String?;
+
+  final String? text, desc, viewId, label;
+
+  String get displayLabel => label ?? text ?? desc ?? viewId ?? '';
+}
+
+class PhoneAppShortcut {
+  PhoneAppShortcut.fromMap(SkillWireMap map)
+    : name = _field(map, 'name'),
+      url = _field(map, 'url'),
+      description = map['description'] as String? ?? '';
+
+  final String name, url, description;
+}
+
+class PhoneAppProfile {
+  PhoneAppProfile.fromMap(SkillWireMap map)
+    : packageName = _field(map, 'package'),
+      popupGuards = map['popup_guards'] == null
+          ? const []
+          : _items(map, 'popup_guards', (v) => PhonePopupGuard.fromMap(v as SkillWireMap)),
+      shortcuts = map['shortcuts'] == null
+          ? const []
+          : _items(map, 'shortcuts', (v) => PhoneAppShortcut.fromMap(v as SkillWireMap)),
+      quirks = map['quirks'] == null ? const [] : _items(map, 'quirks', (v) => v as String),
+      updatedAt = (map['updated_at'] as num?)?.toInt() ?? 0;
+
+  final String packageName;
+  final List<PhonePopupGuard> popupGuards;
+  final List<PhoneAppShortcut> shortcuts;
+  final List<String> quirks;
+  final int updatedAt;
+
+  int get ruleCount => popupGuards.length + shortcuts.length + quirks.length;
+}
+
 class PhoneSkillListing {
   PhoneSkillListing.fromMap(SkillWireMap map)
     : learn = _field(map, 'learn'),
       skills = _items(map, 'skills', (v) => PhoneSkill.fromMap(v as SkillWireMap)),
       drafts = _items(map, 'drafts', (v) => PhoneSkillDraft.fromMap(v as SkillWireMap)),
       legacy = _items(map, 'legacy', (v) => PhoneLegacySkill.fromMap(v as SkillWireMap)),
-      archived = _items(map, 'archived', (v) => v as String);
+      archived = _items(map, 'archived', (v) => v as String),
+      appProfiles = map['appProfiles'] == null
+          ? const []
+          : _items(map, 'appProfiles', (v) => PhoneAppProfile.fromMap(v as SkillWireMap));
   final bool learn;
   final List<PhoneSkill> skills;
   final List<PhoneSkillDraft> drafts;
   final List<PhoneLegacySkill> legacy;
   final List<String> archived;
+  final List<PhoneAppProfile> appProfiles;
+
+  int get appRuleCount => appProfiles.fold<int>(0, (sum, p) => sum + p.ruleCount);
 }
 
 sealed class PhoneSkillEvent {
   const PhoneSkillEvent();
+}
+
+final class PhoneSkillChangedEvent extends PhoneSkillEvent {
+  const PhoneSkillChangedEvent();
 }
 
 final class PhoneSkillDraftEvent extends PhoneSkillEvent {

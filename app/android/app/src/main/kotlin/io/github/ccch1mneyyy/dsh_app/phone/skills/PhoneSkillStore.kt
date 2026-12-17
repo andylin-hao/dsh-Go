@@ -35,6 +35,12 @@ internal class PhoneSkillStore(
         return directory(home.resolve("skills"))
     }
 
+    private fun skillsOrNull(): Path? {
+        val home = root.resolve("root/.dsh")
+        if (!Files.isDirectory(home, NOFOLLOW_LINKS) || home.toFile().canonicalFile.toPath() != home) return null
+        return directory(home.resolve("skills"))
+    }
+
     private data class Version(val at: Long, val body: String, val script: Map<String, Any?>? = null) {
         fun disk() = mapOf("at" to at, "body" to body, "script" to script)
     }
@@ -54,18 +60,22 @@ internal class PhoneSkillStore(
         val managed = names.sorted().mapNotNull(::load)
         val saved = managed.filter { it.body != null }.map(::saved)
         val archived = managed.filter { it.body == null && it.versions.isNotEmpty() }.map { it.name }
-        val legacy = children(skills).mapNotNull { path ->
-            val name = path.fileName.toString()
-            if (!PhoneSkillDocument.legacyName.matches(name) || !Files.isDirectory(path, NOFOLLOW_LINKS) ||
-                !Files.isRegularFile(path.resolve("SKILL.md"), NOFOLLOW_LINKS)) return@mapNotNull null
-            mapOf("name" to name, "path" to "skills/" + name + "/SKILL.md")
-        }.sortedBy { it.getValue("name") }
+        val legacy = skillsOrNull()?.let { dir ->
+            children(dir).mapNotNull { path ->
+                val name = path.fileName.toString()
+                if (!PhoneSkillDocument.legacyName.matches(name) || !Files.isDirectory(path, NOFOLLOW_LINKS) ||
+                    !Files.isRegularFile(path.resolve("SKILL.md"), NOFOLLOW_LINKS)) return@mapNotNull null
+                mapOf("name" to name, "path" to "skills/" + name + "/SKILL.md")
+            }.sortedBy { it.getValue("name") }
+        } ?: emptyList()
         return PhoneSkillListing(saved, drafts(), legacy, archived)
     }
 
     /** Suppress unconfirmed same-prefix files in the engine provider without adopting their bytes. */
-    fun quarantined(accepted: Set<String>): List<String> = children(skills).map { it.fileName.toString() }
-        .filter { PhoneSkillDocument.validName(it) && it !in accepted }.sorted()
+    fun quarantined(accepted: Set<String>): List<String> = skillsOrNull()?.let { dir ->
+        children(dir).map { it.fileName.toString() }
+            .filter { PhoneSkillDocument.validName(it) && it !in accepted }.sorted()
+    } ?: emptyList()
 
     fun get(name: String): PhoneSkillSaved = saved(existing(name))
 
@@ -181,6 +191,55 @@ internal class PhoneSkillStore(
         if (hash != null && hash != old.body?.let(::skillFingerprint)) changedSkill()
         return saved(commit(rest.copy(body = body, script = version.script, updated = now(), versions = archive(rest),
             status = old.status.copy(needsRelearn = false)), hash, scriptHash(old.script), stateBeforeCommit = true))
+    }
+
+    /**
+     * Creates or surgically updates a validated, compiled procedural skill (used by remote agents
+     * via the modular `memory` tool). Always validates both the Markdown document and the executable
+     * script, enforces a per-app cap on new skills, archives prior revisions, and starts/resets the
+     * procedure in `trial` so it must succeed in real use before becoming `active`.
+     */
+    fun upsertProcedure(
+        document: PhoneSkillDocument,
+        script: Map<String, Any?>,
+        maxPerApp: Int = MAX_PROCEDURES_PER_APP,
+    ): PhoneSkillSaved {
+        val safe = checked(document)
+        val parsedScript = try {
+            PhoneSkillScript.parse(script)
+        } catch (e: Exception) {
+            invalidSkill(e.message ?: "Invalid skill script.")
+        }
+        val old = load(safe.name)
+        val existingBody = old?.body
+        if (existingBody == null) {
+            val activeSkills = list().skills.filter { it.status.state != "suspended" }
+            for (app in safe.apps) {
+                val count = activeSkills.count { app in it.document.apps }
+                if (count >= maxPerApp) {
+                    invalidSkill("App $app already has $maxPerApp active/trial skills; update or delete an existing one first.")
+                }
+            }
+        }
+        val baseStatus = if (existingBody == null) PhoneSkillStatus() else old.status
+        val nextStatus = baseStatus.copy(
+            state = "trial",
+            scored = emptyList(),
+            suspensionReason = null,
+            needsRelearn = false,
+        )
+        val body = safe.render(nextStatus.state, "written", null)
+        val hash = guestHashOrNull(safe.name)
+        val prevScriptHash = scriptHash(old?.script)
+        val next = Record(
+            name = safe.name,
+            body = body,
+            status = nextStatus,
+            updated = now(),
+            versions = archive(old),
+            script = parsedScript.toMap(),
+        )
+        return saved(commit(next, hash, prevScriptHash))
     }
 
     fun delete(name: String) {
@@ -335,10 +394,15 @@ internal class PhoneSkillStore(
 
     private fun publish(record: Record): Boolean {
         val pending = records.resolve(record.name + ".pending")
+        val guestSkills = skillsOrNull()
+        if (guestSkills == null) {
+            finish(record, pending)
+            return true
+        }
         if (record.statusOnly) {
             // State is native-owned. An independently edited or unlinked guest document cannot
             // veto a suspension and must not be replaced by our mirror. Never follow a guest link.
-            val dir = skills.resolve(record.name)
+            val dir = guestSkills.resolve(record.name)
             if (Files.isDirectory(dir, NOFOLLOW_LINKS)) {
                 val md = dir.resolve("SKILL.md")
                 if (Files.isRegularFile(md, NOFOLLOW_LINKS) && fileHash(md) == record.previous &&
@@ -402,7 +466,8 @@ internal class PhoneSkillStore(
 
     /** Recovery never needs this derived sidecar; an archived restore may leave it absent. */
     private fun projectState(record: Record) {
-        val dir = skills.resolve(record.name)
+        val guestSkills = skillsOrNull() ?: return
+        val dir = guestSkills.resolve(record.name)
         if (!Files.isDirectory(dir, NOFOLLOW_LINKS)) return
         if (record.body == null) {
             Files.deleteIfExists(dir.resolve(".state.json"))
@@ -425,6 +490,9 @@ internal class PhoneSkillStore(
             invalidSkill("Invalid skill directory.")
         return path
     }
+
+    private fun guestHashOrNull(name: String, file: String = "SKILL.md"): String? =
+        if (skillsOrNull() == null) null else guestHash(name, file)
 
     private fun guestHash(name: String, file: String = "SKILL.md"): String? {
         val path = skillDir(name).resolve(file)
@@ -482,5 +550,6 @@ internal class PhoneSkillStore(
     companion object {
         // Script depth 16 plus the record -> versions -> version -> script wrapper.
         private const val RECORD_DEPTH = 19
+        const val MAX_PROCEDURES_PER_APP = 8
     }
 }

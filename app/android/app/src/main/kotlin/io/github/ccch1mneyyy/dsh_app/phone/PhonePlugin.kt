@@ -310,7 +310,7 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                 control.background.setBackgroundViewport(if (args != null && args.keys == setOf("preset")) args["preset"] else null)
             }
             "skills.list", "skills.get", "skills.setLearn", "skills.accept", "skills.discard", "skills.save",
-            "skills.setEnabled", "skills.restore", "skills.delete" -> control.skillsCall(call.method, call.arguments) { value ->
+            "skills.setEnabled", "skills.restore", "skills.delete", "skills.deleteAppRule" -> control.skillsCall(call.method, call.arguments) { value ->
                 main.post { result.success(value) }
             }
             "inspectSkillReplay" -> inspectSkillReplay(call, result)

@@ -5,6 +5,7 @@ import io.github.ccch1mneyyy.dsh_app.phone.PhoneTasks
 import io.github.ccch1mneyyy.dsh_app.phone.runtime.PhonePlan
 import io.github.ccch1mneyyy.dsh_app.phone.runtime.PhonePlanResult
 import io.github.ccch1mneyyy.dsh_app.phone.runtime.PlanOutcome
+import io.github.ccch1mneyyy.dsh_app.phone.runtime.SkillContext
 
 /** Prepare and settle on the existing skill-store worker; core executes the plan outside that worker. */
 internal class PhoneSkillScriptReplay(private val store: PhoneSkillStore) {
@@ -38,14 +39,32 @@ internal class PhoneSkillScriptReplay(private val store: PhoneSkillStore) {
         class Ready internal constructor(
             val plan: PhonePlan,
             private val store: PhoneSkillStore,
-            private val name: String,
+            val name: String,
             private val fingerprint: String,
             private val script: PhoneSkillScript,
-            private val appsChanged: Boolean,
+            val appsChanged: Boolean,
+            val display: String = name,
+            val pitfalls: String? = null,
         ) : Preparation {
             val readStamp = PhoneSkillReadStamp(name, fingerprint)
             private var settled = false
             private var finished: Reply.Finished? = null
+
+            fun skillContext(): SkillContext = SkillContext(
+                name = name,
+                display = display,
+                appsChanged = appsChanged,
+                pitfalls = pitfalls?.trim()?.takeIf { it.isNotEmpty() }?.take(240),
+                stepSummaries = script.steps.mapIndexed { i, step ->
+                    val act = step["do"] as? String ?: "step"
+                    val on = (step["on"] as? Map<*, *>)?.let { m ->
+                        listOfNotNull(m["text"], m["desc"], m["view_id"]).firstOrNull()?.let { v ->
+                            if (v is Map<*, *>) "<${v["parameter"]}>" else v.toString()
+                        }
+                    }
+                    if (on != null) "${i + 1}. $act($on)" else "${i + 1}. $act"
+                },
+            )
 
             fun settle(result: PhonePlanResult): Reply.Finished {
                 finished?.let { return it }
@@ -137,7 +156,11 @@ internal class PhoneSkillScriptReplay(private val store: PhoneSkillStore) {
             current != null && (compiled.version != null && current.version != null && compiled.version != current.version ||
                 compiled.signature != null && current.signature != null && compiled.signature != current.signature)
         }
-        return Preparation.Ready(plan, store, name, saved.readFingerprint, script, changed)
+        return Preparation.Ready(
+            plan, store, name, saved.readFingerprint, script, changed,
+            display = saved.document.display,
+            pitfalls = saved.document.sections["pitfalls"],
+        )
     }
 
     /** Synchronous fixture adapter; the native resolvePlanSkill ABI leaves execution to core. */
