@@ -185,6 +185,9 @@ class RemoteAgentsController extends Notifier<Map<String, AgentComputer>> {
   /// Computer [id]'s daemon accepts file attachments uploaded alongside prompts (`agents.files.v1`).
   bool hasFiles(String id) => session(id)?.host.has('agents.files.v1') ?? false;
 
+  /// Computer [id]'s daemon supports chunked phone-to-computer uploads (`agents.uploadChunks.v1`).
+  bool hasUploadChunks(String id) => session(id)?.host.has('agents.uploadChunks.v1') ?? false;
+
   /// Computer [id]'s daemon supports switching session model & ACP config options (`agents.config.v1`).
   bool hasConfig(String id) => session(id)?.host.has('agents.config.v1') ?? false;
 
@@ -421,6 +424,7 @@ class AgentChatController extends Notifier<AgentChatState> {
   final _sentImages = <int, List<DraftAttachment>>{};
   List<DraftAttachment>? _pendingImages;
   final _fileDownloads = <String, Future<File?>>{};
+  final _fileProgress = <String, List<void Function(int received, int total)>>{};
   LinkSession? _session;
   StreamSubscription<LinkNotice>? _notices;
   StreamSubscription<LinkSession?>? _sessions;
@@ -621,22 +625,121 @@ class AgentChatController extends Notifier<AgentChatState> {
   Future<bool> _call(String method, Map<String, Object?> params, {bool starts = false}) async =>
       (await _callResult(method, params, starts: starts)).ok;
 
+  static const _uploadChunkBytes = 128 * 1024;
+  static const _uploadChunkTimeout = Duration(seconds: 25);
+
+  Future<void> _cancelUploads(LinkSession s, List<String> uploadIds) async {
+    if (s.isClosed || uploadIds.isEmpty) return;
+    for (final id in uploadIds) {
+      unawaited(s.call('sessions.cancelUpload', {'id': key.session, 'uploadId': id}).catchError((Object _) => null));
+    }
+  }
+
+  Future<List<String>> _uploadDraftsChunked(
+    LinkSession s,
+    List<DraftAttachment> drafts, {
+    void Function(int sent, int total)? onProgress,
+  }) async {
+    var total = 0;
+    for (final d in drafts) {
+      total += d.bytes.length;
+    }
+    var uploaded = 0;
+    final ids = <String>[];
+    onProgress?.call(0, total);
+    try {
+      for (final d in drafts) {
+        final bytes = d.bytes;
+        var offset = 0;
+        String? uploadId;
+        while (true) {
+          if (s.isClosed) throw const LinkCallError('closed');
+          final end = offset + _uploadChunkBytes > bytes.length ? bytes.length : offset + _uploadChunkBytes;
+          final chunk = bytes.sublist(offset, end);
+          final done = end >= bytes.length;
+          final r = await s
+              .call('sessions.uploadChunk', {
+                'id': key.session,
+                'uploadId': ?uploadId,
+                if (uploadId == null) 'name': d.name,
+                if (uploadId == null) 'mimeType': d.mediaType ?? 'application/octet-stream',
+                if (uploadId == null && d.isImage) 'asImage': true,
+                'offset': offset,
+                'data': base64Encode(chunk),
+                'done': done,
+              })
+              .timeout(_uploadChunkTimeout);
+          if (r is! Map || r['uploadId'] is! String) throw const LinkCallError('malformed');
+          uploadId = r['uploadId'] as String;
+          offset = end;
+          uploaded += chunk.length;
+          onProgress?.call(uploaded, total);
+          if (done) {
+            ids.add(uploadId);
+            break;
+          }
+        }
+      }
+      return ids;
+    } catch (_) {
+      unawaited(_cancelUploads(s, ids));
+      rethrow;
+    }
+  }
+
   Future<bool> send(
     String text, {
     List<DraftAttachment> imageDrafts = const [],
+    List<DraftAttachment> fileDrafts = const [],
     List<Map<String, Object?>> files = const [],
+    void Function(int sent, int total)? onUploadProgress,
   }) async {
-    final images = [
-      for (final d in imageDrafts)
-        if (d.isImage) {'data': base64Encode(d.bytes), 'mimeType': d.mediaType},
-    ];
+    final s = _session;
+    if (s == null || s.isClosed) {
+      _publish(error: 'closed');
+      return false;
+    }
+    final useChunked = s.host.has('agents.uploadChunks.v1') && (imageDrafts.isNotEmpty || fileDrafts.isNotEmpty);
     if (imageDrafts.isNotEmpty) _pendingImages = imageDrafts;
+    final uploadedIds = <String>[];
+    if (useChunked) {
+      try {
+        uploadedIds.addAll(await _uploadDraftsChunked(s, [...imageDrafts, ...fileDrafts], onProgress: onUploadProgress));
+      } on LinkCallError catch (e) {
+        if (identical(_pendingImages, imageDrafts)) _pendingImages = null;
+        _publish(error: e.code);
+        return false;
+      } on TimeoutException {
+        if (identical(_pendingImages, imageDrafts)) _pendingImages = null;
+        _publish(error: 'timeout');
+        return false;
+      } catch (_) {
+        if (identical(_pendingImages, imageDrafts)) _pendingImages = null;
+        _publish(error: 'upload_failed');
+        return false;
+      }
+    }
+    final inlineImages = useChunked
+        ? const <Map<String, Object?>>[]
+        : [
+            for (final d in imageDrafts)
+              if (d.isImage) {'data': base64Encode(d.bytes), 'mimeType': d.mediaType},
+          ];
+    final inlineFiles = useChunked
+        ? files
+        : [
+            ...files,
+            for (final d in fileDrafts)
+              {'name': d.name, 'data': base64Encode(d.bytes), 'mimeType': d.mediaType ?? 'application/octet-stream'},
+          ];
     final res = await _callResult('sessions.prompt', {
       'text': text,
-      if (images.isNotEmpty) 'images': images,
-      if (files.isNotEmpty) 'files': files,
+      if (inlineImages.isNotEmpty) 'images': inlineImages,
+      if (inlineFiles.isNotEmpty) 'files': inlineFiles,
+      if (uploadedIds.isNotEmpty) 'uploadedFiles': uploadedIds,
     }, starts: true);
     if (!res.ok) {
+      if (uploadedIds.isNotEmpty) unawaited(_cancelUploads(s, uploadedIds));
       if (identical(_pendingImages, imageDrafts)) _pendingImages = null;
       return false;
     }
@@ -692,59 +795,95 @@ class AgentChatController extends Notifier<AgentChatState> {
 
   Future<bool> rename(String title) => _call('sessions.rename', {'title': title});
 
-  /// Downloads a file sent by the remote agent in 512 KB chunks into a local cache file.
-  Future<File?> downloadFile(AgentFileItem item) async {
+  static const _readFileChunkBytes = 128 * 1024;
+  static const _readFileChunkTimeout = Duration(seconds: 25);
+
+  /// Downloads a file sent by the remote agent in 128 KB chunks into a local cache file.
+  /// Never throws; returns null on disconnect, timeout, or I/O error.
+  Future<File?> downloadFile(
+    AgentFileItem item, {
+    void Function(int received, int total)? onProgress,
+  }) async {
+    final listeners = onProgress == null ? null : (_fileProgress[item.fileId] ??= []);
+    listeners?.add(onProgress!);
     final existing = _fileDownloads[item.fileId];
-    if (existing != null) return existing;
-    final future = _downloadFileImpl(item).whenComplete(() => _fileDownloads.remove(item.fileId));
+    if (existing != null) {
+      return existing.whenComplete(() => listeners?.remove(onProgress));
+    }
+    final future = _downloadFileImpl(item).whenComplete(() {
+      _fileDownloads.remove(item.fileId);
+      _fileProgress.remove(item.fileId);
+    });
     _fileDownloads[item.fileId] = future;
     return future;
   }
 
-  Future<File?> _downloadFileImpl(AgentFileItem item) async {
-    final safeName = item.name.replaceAll(RegExp(r'[^A-Za-z0-9._\-\u4e00-\u9fff]+'), '_');
-    final cleanName = safeName.isEmpty ? 'file' : safeName;
-    final root = await getTemporaryDirectory();
-    final dir = Directory('${root.path}/agent_received_files/${_safePart(key.computer)}_${_safePart(key.session)}');
-    final target = File('${dir.path}/${_safePart(item.fileId)}_$cleanName');
-    if (await target.exists()) {
-      final len = await target.length();
-      if (len > 0 && (item.size <= 0 || len == item.size)) return target;
+  void _emitFileProgress(String fileId, int received, int total) {
+    final listeners = _fileProgress[fileId];
+    if (listeners == null || listeners.isEmpty) return;
+    for (final cb in List<void Function(int, int)>.of(listeners)) {
+      cb(received, total);
     }
-    final s = _session;
-    if (s == null || s.isClosed) return null;
-    await dir.create(recursive: true);
-    final tmp = File('${target.path}.part');
-    final sink = tmp.openWrite();
-    var offset = 0;
+  }
+
+  Future<File?> _downloadFileImpl(AgentFileItem item) async {
+    File? tmp;
+    RandomAccessFile? raf;
     try {
+      final root = await getTemporaryDirectory();
+      final dir = Directory('${root.path}/agent_received_files/${_safePart(key.computer)}_${_safePart(key.session)}');
+      final target = File('${dir.path}/${safeAgentCacheFileName(item.fileId, item.name)}');
+      if (await target.exists()) {
+        final len = await target.length();
+        if (len > 0 && (item.size <= 0 || len == item.size)) return target;
+      }
+      final s = _session;
+      if (s == null || s.isClosed || !s.host.has('agents.receiveFiles.v1')) return null;
+      await dir.create(recursive: true);
+      final partFile = tmp = File('${target.path}.part');
+      raf = await partFile.open(mode: FileMode.write);
+      var offset = 0;
+      var total = item.size;
       while (true) {
-        final r = await s.call('sessions.readFile', {
-          'id': key.session,
-          'fileId': item.fileId,
-          'offset': offset,
-          'maxBytes': 512 * 1024,
-        });
+        if (s.isClosed) throw const LinkCallError('closed');
+        final r = await s
+            .call('sessions.readFile', {
+              'id': key.session,
+              'fileId': item.fileId,
+              'offset': offset,
+              'maxBytes': _readFileChunkBytes,
+            })
+            .timeout(_readFileChunkTimeout);
         if (r is! Map) throw StateError('Invalid file chunk');
+        if (r['size'] is num && (r['size'] as num).toInt() > 0) {
+          total = (r['size'] as num).toInt();
+        }
         final b64 = r['data'] is String ? r['data'] as String : '';
         final bytes = b64.isEmpty ? const <int>[] : base64Decode(b64);
         if (bytes.isNotEmpty) {
-          sink.add(bytes);
+          await raf.writeFrom(bytes);
           offset += bytes.length;
+          _emitFileProgress(item.fileId, offset, total);
         }
         final done = r['done'] == true || bytes.isEmpty;
         if (done) break;
       }
-      await sink.flush();
-      await sink.close();
+      await raf.close();
+      raf = null;
+      if (offset <= 0) {
+        try {
+          if (await partFile.exists()) await partFile.delete();
+        } catch (_) {}
+        return null;
+      }
       if (await target.exists()) await target.delete();
-      return await tmp.rename(target.path);
+      return await partFile.rename(target.path);
     } catch (_) {
       try {
-        await sink.close();
+        await raf?.close();
       } catch (_) {}
       try {
-        if (await tmp.exists()) await tmp.delete();
+        if (tmp != null && await tmp.exists()) await tmp.delete();
       } catch (_) {}
       return null;
     }
@@ -760,3 +899,29 @@ class AgentChatController extends Notifier<AgentChatState> {
 final agentChatProvider = NotifierProvider.autoDispose.family<AgentChatController, AgentChatState, AgentChatKey>(
   AgentChatController.new,
 );
+
+/// Builds a filesystem-safe cache filename capped well below POSIX's 255-byte `NAME_MAX`
+/// (leaving room for `.part`) while preserving any short extension.
+String safeAgentCacheFileName(String fileId, String rawName) {
+  final id = fileId.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+  final prefix = '${id.length > 32 ? id.substring(0, 32) : id}_';
+  final cleaned = rawName.replaceAll(RegExp(r'[^A-Za-z0-9._\-\u4e00-\u9fff]+'), '_').replaceFirst(RegExp(r'^\.+'), '');
+  final base = cleaned.isEmpty ? 'file' : cleaned;
+  final dot = base.lastIndexOf('.');
+  final hasExt = dot > 0 && base.length - dot <= 12;
+  final ext = hasExt ? base.substring(dot) : '';
+  final stem = hasExt ? base.substring(0, dot) : base;
+  // Cap total UTF-8 bytes at 180 so `${name}.part` always fits in 255 bytes even on CJK names.
+  final maxStemBytes = (180 - utf8.encode(prefix).length - utf8.encode(ext).length).clamp(8, 160);
+  final out = StringBuffer();
+  var used = 0;
+  for (final rune in stem.runes) {
+    final ch = String.fromCharCode(rune);
+    final len = utf8.encode(ch).length;
+    if (used + len > maxStemBytes) break;
+    out.write(ch);
+    used += len;
+  }
+  final finalStem = out.isEmpty ? 'file' : out.toString();
+  return '$prefix$finalStem$ext';
+}

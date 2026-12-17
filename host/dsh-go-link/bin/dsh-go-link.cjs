@@ -26,16 +26,17 @@ const { spawn } = require('child_process')
 
 const { EventEmitter } = require('events')
 
-const VERSION = '0.3.6'
+const VERSION = '0.3.7'
 const PROTOCOL = 1
 /**
  * What this daemon offers in protocol 1; the phone uses a feature only when it is listed.
  * `agents.acp.v2`: per-agent environment, bypass, and the folder's earlier sessions to resume.
  * `agents.files.v1`: file attachments uploaded to the session folder alongside prompts.
+ * `agents.uploadChunks.v1`: chunked phone-to-computer file & image uploads (`sessions.uploadChunk` + `uploadedFiles`).
  * `agents.receiveFiles.v1`: agent-to-phone file & image delivery (`send_file` MCP tool + `sessions.readFile`).
  * `agents.config.v1`: session model & ACP config options (`sessions.setModel`, `sessions.setConfig`).
  */
-const CAPS = ['phone.mcp.v1', 'rpc.v1', 'agents.acp.v1', 'agents.acp.v2', 'agents.files.v1', 'agents.receiveFiles.v1', 'agents.config.v1', 'lan.v1']
+const CAPS = ['phone.mcp.v1', 'rpc.v1', 'agents.acp.v1', 'agents.acp.v2', 'agents.files.v1', 'agents.uploadChunks.v1', 'agents.receiveFiles.v1', 'agents.config.v1', 'lan.v1']
 const PAIR_TTL_MS = 10 * 60 * 1000
 /** A daemon with nothing to do (no phone, agents, running session or network listener) exits after this. */
 const IDLE_EXIT_MS = 30 * 60 * 1000
@@ -842,6 +843,9 @@ const MAX_REPLAY_CHUNK_CHARS = 32 * 1024
 const MAX_FILES_PER_PROMPT = 8
 const MAX_FILE_BYTES = 8 * 1024 * 1024
 const MAX_PROMPT_FILES_BYTES = 10 * 1024 * 1024
+const MAX_UPLOAD_CHUNK_FILE_BYTES = 25 * 1024 * 1024
+const MAX_UPLOAD_CHUNK_TOTAL_BYTES = 30 * 1024 * 1024
+const MAX_STAGED_UPLOADS_PER_SESSION = 32
 /** The agent's record of a session newer than ours by more than this: it went on elsewhere. */
 const OUTSIDE_SLACK_MS = 30 * 1000
 /** Opening a session checks the agent's record at most this often. */
@@ -1061,6 +1065,7 @@ class AgentSession {
     this.ticket = null
     this.stderr = []
     this.replaying = null
+    this.stagedUploads = new Map()
     this.replayUser = null
     this.replayChunk = null
     /** The check against the agent's own record in flight (refreshFromAgent), and when it last ran. */
@@ -1233,6 +1238,7 @@ class AgentSession {
           this.flushReplayUser()
           this.flushReplayChunk()
           this.replaying = null
+    this.stagedUploads = new Map()
         }
         if (this.meta.imported) {
           delete this.meta.imported
@@ -1410,18 +1416,148 @@ class AgentSession {
     this.permissions.clear()
   }
 
+  uploadDir () {
+    let dir = path.join(this.meta.cwd, '.dsh-go-uploads')
+    try {
+      ensureDir(dir)
+      return dir
+    } catch (e) {
+      dir = path.join(path.dirname(this.daemon.files.sessions), 'uploads', this.id)
+      ensureDir(dir)
+      return dir
+    }
+  }
+
+  /** Safe filename capped well below POSIX's 255-byte NAME_MAX even for CJK names. */
+  safeUploadName (rawName, fallback) {
+    const cleaned = String(rawName || '').replace(/[^A-Za-z0-9._\-\u4e00-\u9fff]+/g, '_').replace(/^\.+/, '')
+    const base = cleaned || fallback
+    const dot = base.lastIndexOf('.')
+    const hasExt = dot > 0 && base.length - dot <= 12
+    const ext = hasExt ? base.slice(dot) : ''
+    const stem = hasExt ? base.slice(0, dot) : base
+    const maxStemBytes = Math.max(8, 160 - Buffer.byteLength(ext, 'utf8'))
+    let out = ''
+    let used = 0
+    for (const ch of stem) {
+      const len = Buffer.byteLength(ch, 'utf8')
+      if (used + len > maxStemBytes) break
+      out += ch
+      used += len
+    }
+    return (out || fallback) + ext
+  }
+
+  cleanupStagedUpload (entry) {
+    if (!entry) return
+    for (const p of [entry.tmpPath, entry.finalPath]) {
+      if (p) { try { fs.unlinkSync(p) } catch (e) {} }
+    }
+  }
+
+  /** Receives one chunk of an uploaded file or image (`agents.uploadChunks.v1`). */
+  receiveUploadChunk (p = {}) {
+    if (this.status === 'closed') throw Object.assign(new Error('This session is closed.'), { code: 'closed' })
+    let uploadId = typeof p.uploadId === 'string' && p.uploadId ? p.uploadId : ''
+    let entry = uploadId ? this.stagedUploads.get(uploadId) : null
+    if (!entry) {
+      if (uploadId) throw Object.assign(new Error('Upload not found.'), { code: 'not_found' })
+      while (this.stagedUploads.size >= MAX_STAGED_UPLOADS_PER_SESSION) {
+        const oldestKey = this.stagedUploads.keys().next().value
+        if (!oldestKey) break
+        this.cleanupStagedUpload(this.stagedUploads.get(oldestKey))
+        this.stagedUploads.delete(oldestKey)
+      }
+      const dir = this.uploadDir()
+      uploadId = 'u' + crypto.randomBytes(6).toString('hex')
+      const rawName = typeof p.name === 'string' && p.name.trim() ? path.basename(p.name.trim()) : 'attachment'
+      const mimeType = typeof p.mimeType === 'string' && p.mimeType.trim() ? p.mimeType.trim() : 'application/octet-stream'
+      const asImage = p.asImage === true
+      const tmpPath = path.join(dir, `.staging-${uploadId}.part`)
+      fs.writeFileSync(tmpPath, Buffer.alloc(0), { mode: 0o600 })
+      entry = { uploadId, name: rawName, mimeType, asImage, tmpPath, finalPath: null, size: 0, ready: false, at: Date.now() }
+      this.stagedUploads.set(uploadId, entry)
+    }
+    if (entry.ready) throw Object.assign(new Error('Upload already completed.'), { code: 'bad_upload' })
+    const offset = Number.isFinite(Number(p.offset)) ? Math.floor(Number(p.offset)) : entry.size
+    if (offset !== entry.size) {
+      this.cancelUpload(uploadId)
+      throw Object.assign(new Error('Upload chunk offset mismatch.'), { code: 'bad_offset' })
+    }
+    const b64 = typeof p.data === 'string' ? p.data : ''
+    const buf = b64 ? Buffer.from(b64, 'base64') : Buffer.alloc(0)
+    const maxBytes = entry.asImage ? MAX_FILE_BYTES : MAX_UPLOAD_CHUNK_FILE_BYTES
+    if (entry.size + buf.length > maxBytes) {
+      this.cancelUpload(uploadId)
+      throw Object.assign(new Error('Attached file is too large.'), { code: 'file_too_large' })
+    }
+    if (buf.length) {
+      fs.appendFileSync(entry.tmpPath, buf, { mode: 0o600 })
+      entry.size += buf.length
+    }
+    if (p.done === true) {
+      if (entry.size <= 0) {
+        this.cancelUpload(uploadId)
+        throw Object.assign(new Error('Attached file is empty.'), { code: 'empty_file' })
+      }
+      if (!entry.asImage) {
+        const dir = path.dirname(entry.tmpPath)
+        const safe = this.safeUploadName(entry.name, 'file')
+        const finalPath = path.join(dir, `${Date.now().toString(36)}-${uploadId.slice(0, 6)}-${safe}`)
+        fs.renameSync(entry.tmpPath, finalPath)
+        entry.tmpPath = null
+        entry.finalPath = finalPath
+      }
+      entry.ready = true
+      return { uploadId, name: entry.name, size: entry.size, done: true }
+    }
+    return { uploadId, offset: entry.size, done: false }
+  }
+
+  cancelUpload (uploadId) {
+    const entry = this.stagedUploads.get(uploadId)
+    if (!entry) return
+    this.stagedUploads.delete(uploadId)
+    this.cleanupStagedUpload(entry)
+  }
+
+  /** Consumes completed chunked uploads for a prompt; images are read for ACP and unlinked. */
+  consumeUploadedFiles (ids) {
+    if (!Array.isArray(ids) || !ids.length) return { images: [], files: [] }
+    const entries = []
+    let totalBytes = 0
+    for (const rawId of ids.slice(0, MAX_FILES_PER_PROMPT)) {
+      const id = String(rawId || '')
+      const entry = this.stagedUploads.get(id)
+      if (!entry || !entry.ready) throw Object.assign(new Error('Uploaded attachment is missing or incomplete.'), { code: 'not_found' })
+      totalBytes += entry.size
+      if (totalBytes > MAX_UPLOAD_CHUNK_TOTAL_BYTES) {
+        throw Object.assign(new Error('Attached files are too large.'), { code: 'file_too_large' })
+      }
+      entries.push(entry)
+    }
+    const images = []
+    const files = []
+    for (const entry of entries) {
+      this.stagedUploads.delete(entry.uploadId)
+      if (entry.asImage) {
+        const buf = fs.readFileSync(entry.tmpPath)
+        try { fs.unlinkSync(entry.tmpPath) } catch (e) {}
+        entry.tmpPath = null
+        images.push({ data: buf.toString('base64'), mimeType: entry.mimeType })
+      } else {
+        files.push({ name: entry.name, path: entry.finalPath, mimeType: entry.mimeType })
+      }
+    }
+    return { images, files }
+  }
+
   /** Writes uploaded prompt attachments into a safe folder for the agent to read. */
   savePromptFiles (files) {
     if (!Array.isArray(files) || !files.length) return []
     const out = []
     let totalBytes = 0
-    let dir = path.join(this.meta.cwd, '.dsh-go-uploads')
-    try {
-      ensureDir(dir)
-    } catch (e) {
-      dir = path.join(path.dirname(this.daemon.files.sessions), 'uploads', this.id)
-      ensureDir(dir)
-    }
+    const dir = this.uploadDir()
     const stamp = Date.now().toString(36)
     let index = 0
     for (const f of files.slice(0, MAX_FILES_PER_PROMPT)) {
@@ -1432,7 +1568,7 @@ class AgentSession {
       totalBytes += buf.length
       if (totalBytes > MAX_PROMPT_FILES_BYTES) throw Object.assign(new Error('Attached files are too large.'), { code: 'file_too_large' })
       const rawName = typeof f.name === 'string' && f.name.trim() ? path.basename(f.name.trim()) : `attachment-${index + 1}`
-      const safe = rawName.replace(/[^A-Za-z0-9._\-\u4e00-\u9fff]+/g, '_').replace(/^\.+/, '').slice(0, 80) || `file-${index + 1}`
+      const safe = this.safeUploadName(rawName, `file-${index + 1}`)
       const savedPath = path.join(dir, `${stamp}-${++index}-${safe}`)
       fs.writeFileSync(savedPath, buf, { mode: 0o600 })
       out.push({ name: rawName, path: savedPath, mimeType: typeof f.mimeType === 'string' ? f.mimeType : '' })
@@ -1548,18 +1684,20 @@ class AgentSession {
     }
   }
 
-  async prompt (text, images = [], files = []) {
+  async prompt (text, images = [], files = [], uploadedFiles = []) {
     if (this.status === 'closed') throw Object.assign(new Error('This session is closed.'), { code: 'closed' })
     if (this.status === 'running') throw Object.assign(new Error('The agent is still working.'), { code: 'busy' })
     await this.ensureProcess()
     this.turnText = ''
     this.turnDeliveredPaths = new Set()
-    const saved = this.savePromptFiles(files)
+    const uploaded = this.consumeUploadedFiles(uploadedFiles)
+    const allImages = [...images, ...uploaded.images]
+    const saved = [...this.savePromptFiles(files), ...uploaded.files]
     if (!this.meta.title) {
-      const fallback = saved.length ? saved[0].name : (images.length ? 'Image' : '')
+      const fallback = saved.length ? saved[0].name : (allImages.length ? 'Image' : '')
       this.meta.title = (text.replace(/\s+/g, ' ').trim() || fallback).slice(0, 80)
     }
-    const userEvent = this.append({ kind: 'user', text, images: images.length, ...(saved.length ? { files: saved.map((f) => f.name) } : {}) })
+    const userEvent = this.append({ kind: 'user', text, images: allImages.length, ...(saved.length ? { files: saved.map((f) => f.name) } : {}) })
     this.setStatus('running')
     let promptText = text
     if (saved.length) {
@@ -1568,7 +1706,7 @@ class AgentSession {
     }
     const prompt = []
     if (promptText) prompt.push({ type: 'text', text: promptText })
-    for (const img of images) if (img && img.data && img.mimeType) prompt.push({ type: 'image', data: img.data, mimeType: img.mimeType })
+    for (const img of allImages) if (img && img.data && img.mimeType) prompt.push({ type: 'image', data: img.data, mimeType: img.mimeType })
     if (!prompt.length) prompt.push({ type: 'text', text: '' })
     this.peer.request('session/prompt', { sessionId: this.meta.agentSessionId, prompt }).then(
       (r) => {
@@ -1847,6 +1985,8 @@ class AgentSession {
 
   close () {
     this.stop()
+    for (const entry of this.stagedUploads.values()) this.cleanupStagedUpload(entry)
+    this.stagedUploads.clear()
     this.meta.closed = true
     this.setStatus('closed')
   }
@@ -2608,15 +2748,24 @@ class Daemon {
       case 'sessions.unwatch':
         phone.watching.delete(String(p.id))
         return {}
+      case 'sessions.uploadChunk': {
+        const s = this.session(p.id)
+        return s.receiveUploadChunk(p)
+      }
+      case 'sessions.cancelUpload': {
+        this.session(p.id).cancelUpload(String(p.uploadId || ''))
+        return {}
+      }
       case 'sessions.prompt': {
         const text = typeof p.text === 'string' ? p.text : ''
         const images = Array.isArray(p.images) ? p.images.slice(0, 8) : []
         const files = Array.isArray(p.files) ? p.files.slice(0, MAX_FILES_PER_PROMPT) : []
-        if (!text.trim() && !images.length && !files.length) throw Object.assign(new Error('Nothing to send.'), { code: 'empty' })
+        const uploadedFiles = Array.isArray(p.uploadedFiles) ? p.uploadedFiles.slice(0, MAX_FILES_PER_PROMPT) : []
+        if (!text.trim() && !images.length && !files.length && !uploadedFiles.length) throw Object.assign(new Error('Nothing to send.'), { code: 'empty' })
         const s = this.session(p.id)
         this.takeEnv(s.meta.agent, p.env)
         if (s.checking) await s.checking
-        const seq = await s.prompt(text, images, files)
+        const seq = await s.prompt(text, images, files, uploadedFiles)
         return { seq }
       }
       case 'sessions.cancel':

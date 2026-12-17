@@ -582,3 +582,75 @@ test('agent delivers files and images via send_file, markdown auto-detect, and c
   assert.equal(Buffer.from(docChunk.data, 'base64').toString('utf8'), 'hello from remote computer')
   assert.equal(docChunk.done, true)
 })
+
+test('chunked uploads assemble files and images across chunks, support cancel, and attach to sessions.prompt', async (t) => {
+  const { phone, dir } = await setup(t)
+  const { session } = await phone.call('sessions.new', { agent: 'fake', cwd: dir })
+
+  // Multi-chunk regular file with a very long CJK filename (> 255 UTF-8 bytes raw).
+  const longName = `${'超长中文上传文档'.repeat(18)}.txt`
+  const payload = Buffer.from('chunk-1-content|' + 'x'.repeat(4096) + '|chunk-2-end')
+  const part1 = payload.subarray(0, 2048)
+  const part2 = payload.subarray(2048)
+  const c1 = await phone.call('sessions.uploadChunk', {
+    id: session.id,
+    name: longName,
+    mimeType: 'text/plain',
+    offset: 0,
+    data: part1.toString('base64'),
+    done: false
+  })
+  assert.equal(c1.done, false)
+  assert.equal(c1.offset, part1.length)
+  const c2 = await phone.call('sessions.uploadChunk', {
+    id: session.id,
+    uploadId: c1.uploadId,
+    offset: c1.offset,
+    data: part2.toString('base64'),
+    done: true
+  })
+  assert.equal(c2.done, true)
+  assert.equal(c2.size, payload.length)
+
+  // Chunked image upload (asImage: true).
+  const imgBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+  const i1 = await phone.call('sessions.uploadChunk', {
+    id: session.id,
+    name: 'pic.png',
+    mimeType: 'image/png',
+    asImage: true,
+    offset: 0,
+    data: imgBytes.toString('base64'),
+    done: true
+  })
+  assert.equal(i1.done, true)
+
+  // Cancelled upload is cleaned up and rejected if passed to prompt.
+  const cancelled = await phone.call('sessions.uploadChunk', {
+    id: session.id,
+    name: 'drop.bin',
+    offset: 0,
+    data: Buffer.from('temp').toString('base64'),
+    done: true
+  })
+  await phone.call('sessions.cancelUpload', { id: session.id, uploadId: cancelled.uploadId })
+  await assert.rejects(
+    () => phone.call('sessions.prompt', { id: session.id, text: 'bad', uploadedFiles: [cancelled.uploadId] }),
+    { code: 'not_found' }
+  )
+
+  // Prompt consumes both uploaded image and file; saved file matches exact bytes.
+  await phone.call('sessions.prompt', {
+    id: session.id,
+    text: 'check chunked uploads',
+    uploadedFiles: [i1.uploadId, c2.uploadId]
+  })
+  const userEv = await phone.sessionEvent(session.id, (e) => e.kind === 'user' && e.text === 'check chunked uploads')
+  assert.equal(userEv.images, 1)
+  assert.deepEqual(userEv.files, [longName])
+  const uploadDir = path.join(dir, '.dsh-go-uploads')
+  const savedNames = fs.readdirSync(uploadDir).filter((f) => !f.startsWith('.staging-'))
+  assert.equal(savedNames.length, 1)
+  assert.ok(Buffer.byteLength(savedNames[0], 'utf8') < 255)
+  assert.deepEqual(fs.readFileSync(path.join(uploadDir, savedNames[0])), payload)
+})

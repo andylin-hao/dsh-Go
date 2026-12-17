@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:dsh_link/dsh_link.dart';
@@ -50,11 +49,17 @@ import 'agents_page.dart' show agentStatusText;
 /// Max attachments per prompt sent over dsh-go-link (matches `MAX_FILES_PER_PROMPT` in daemon).
 const _maxAgentAttachments = 8;
 
-/// Max size of one uploaded attachment over the JSON-line link (8 MB).
+/// Max size of one uploaded image or legacy inline attachment (8 MB).
 const _maxAgentFileBytes = 8 * 1024 * 1024;
 
-/// Max combined size of all attachments in one prompt (10 MB, stays under `linkMaxLine` after base64).
+/// Max combined size of inline attachments on older daemons without `agents.uploadChunks.v1` (10 MB).
 const _maxAgentTotalBytes = 10 * 1024 * 1024;
+
+/// Max size of one non-image file when `agents.uploadChunks.v1` is available (25 MB).
+const _maxAgentChunkedFileBytes = 25 * 1024 * 1024;
+
+/// Max combined size of all chunked attachments in one prompt (30 MB).
+const _maxAgentChunkedTotalBytes = 30 * 1024 * 1024;
 
 /// One agent session on a computer: what it says and does, its questions, and a composer.
 class AgentChatPage extends ConsumerStatefulWidget {
@@ -84,6 +89,7 @@ class _AgentChatPageState extends ConsumerState<AgentChatPage> {
 
   List<DraftAttachment> _drafts = const [];
   bool _sending = false;
+  double? _uploadProgress;
   bool _pinned = true;
   bool _scrollScheduled = false;
 
@@ -272,7 +278,10 @@ class _AgentChatPageState extends ConsumerState<AgentChatPage> {
 
   void _addDrafts(List<DraftAttachment> picked, {String? problem}) {
     final l10n = context.l10n;
-    final allowFiles = ref.read(remoteAgentsProvider.notifier).hasFiles(widget.computer);
+    final agents = ref.read(remoteAgentsProvider.notifier);
+    final allowFiles = agents.hasFiles(widget.computer);
+    final chunked = agents.hasUploadChunks(widget.computer);
+    final maxTotal = chunked ? _maxAgentChunkedTotalBytes : _maxAgentTotalBytes;
     final room = _maxAgentAttachments - _drafts.length;
     var heldBytes = totalAttachmentBytes(_drafts);
     final ok = <DraftAttachment>[];
@@ -285,7 +294,8 @@ class _AgentChatPageState extends ConsumerState<AgentChatPage> {
         problem ??= appL10n.stateAttachmentEmpty(a.name);
         continue;
       }
-      if (a.size > _maxAgentFileBytes || heldBytes + a.size > _maxAgentTotalBytes) {
+      final maxSingle = (!a.isImage && chunked) ? _maxAgentChunkedFileBytes : _maxAgentFileBytes;
+      if (a.size > maxSingle || heldBytes + a.size > maxTotal) {
         problem ??= l10n.agentsFileTooLarge;
         continue;
       }
@@ -315,18 +325,34 @@ class _AgentChatPageState extends ConsumerState<AgentChatPage> {
     if (text.isEmpty && _drafts.isEmpty) return;
     final drafts = _drafts;
     _readAloud.stop();
-    setState(() => _sending = true);
+    setState(() {
+      _sending = true;
+      _uploadProgress = drafts.isNotEmpty ? 0.0 : null;
+    });
     try {
       final imageDrafts = <DraftAttachment>[];
-      final files = <Map<String, Object?>>[];
+      final fileDrafts = <DraftAttachment>[];
       for (final d in drafts) {
         if (d.isImage) {
           imageDrafts.add(d);
         } else {
-          files.add({'name': d.name, 'data': base64Encode(d.bytes), 'mimeType': d.mediaType ?? 'application/octet-stream'});
+          fileDrafts.add(d);
         }
       }
-      final ok = await _chat.send(text, imageDrafts: imageDrafts, files: files);
+      final ok = await _chat.send(
+        text,
+        imageDrafts: imageDrafts,
+        fileDrafts: fileDrafts,
+        onUploadProgress: drafts.isEmpty
+            ? null
+            : (sent, total) {
+                if (!mounted || total <= 0) return;
+                final next = (sent / total).clamp(0.0, 1.0);
+                if (_uploadProgress == null || (next - _uploadProgress!).abs() >= 0.02 || next >= 1.0) {
+                  setState(() => _uploadProgress = next);
+                }
+              },
+      );
       if (ok && mounted) {
         _input.clear();
         setState(() => _drafts = const []);
@@ -334,7 +360,12 @@ class _AgentChatPageState extends ConsumerState<AgentChatPage> {
         _scheduleToBottom();
       }
     } finally {
-      if (mounted) setState(() => _sending = false);
+      if (mounted) {
+        setState(() {
+          _sending = false;
+          _uploadProgress = null;
+        });
+      }
     }
   }
 
@@ -550,6 +581,7 @@ class _AgentChatPageState extends ConsumerState<AgentChatPage> {
                                   item: item,
                                   agent: agent,
                                   readKey: '$_readPrefix${item.key}',
+                                  attached: state.attached,
                                   sentImages: item is AgentUserItem ? state.sentImages[item.seq] : null,
                                   onAnswer: _chat.answer,
                                   onDownloadFile: _chat.downloadFile,
@@ -570,6 +602,28 @@ class _AgentChatPageState extends ConsumerState<AgentChatPage> {
                       ],
                     ),
             ),
+            if (_sending && _uploadProgress != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(2),
+                        child: LinearProgressIndicator(
+                          value: _uploadProgress! > 0 ? _uploadProgress : null,
+                          minHeight: 3,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      '${(_uploadProgress! * 100).round()}%',
+                      style: theme.textTheme.labelSmall?.copyWith(color: dsh.textTertiary),
+                    ),
+                  ],
+                ),
+              ),
             Padding(
               padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
               child: Composer(
@@ -763,11 +817,15 @@ class _BypassBanner extends StatelessWidget {
   }
 }
 
+typedef AgentFileDownloader =
+    Future<File?> Function(AgentFileItem item, {void Function(int received, int total)? onProgress});
+
 class _AgentItemView extends StatelessWidget {
   const _AgentItemView({
     required this.item,
     required this.agent,
     required this.readKey,
+    required this.attached,
     this.sentImages,
     required this.onAnswer,
     required this.onDownloadFile,
@@ -776,9 +834,10 @@ class _AgentItemView extends StatelessWidget {
   final AgentItem item;
   final String agent;
   final String readKey;
+  final bool attached;
   final List<DraftAttachment>? sentImages;
   final Future<bool> Function(String requestId, String? optionId) onAnswer;
-  final Future<File?> Function(AgentFileItem item) onDownloadFile;
+  final AgentFileDownloader onDownloadFile;
 
   @override
   Widget build(BuildContext context) {
@@ -889,32 +948,67 @@ class _AgentItemView extends StatelessWidget {
           _ => l10n.agentsErrOther(message.isEmpty ? code : message),
         },
       ),
-      AgentFileItem() => _AgentFileView(item: item as AgentFileItem, onDownload: onDownloadFile),
+      AgentFileItem() => AgentFileView(
+        item: item as AgentFileItem,
+        attached: attached,
+        onDownload: onDownloadFile,
+      ),
     };
   }
 }
 
-class _AgentFileView extends StatefulWidget {
-  const _AgentFileView({required this.item, required this.onDownload});
+/// Inline preview card (for images) or shareable file tile (for other files) sent by a remote agent.
+@visibleForTesting
+class AgentFileView extends StatefulWidget {
+  const AgentFileView({
+    super.key,
+    required this.item,
+    required this.onDownload,
+    this.attached = true,
+  });
 
   final AgentFileItem item;
-  final Future<File?> Function(AgentFileItem item) onDownload;
+  final bool attached;
+  final AgentFileDownloader onDownload;
 
   @override
-  State<_AgentFileView> createState() => _AgentFileViewState();
+  State<AgentFileView> createState() => _AgentFileViewState();
 }
 
-class _AgentFileViewState extends State<_AgentFileView> {
+class _AgentFileViewState extends State<AgentFileView> {
   static const _autoImageBytes = 8 * 1024 * 1024;
 
   File? _file;
   bool _loading = false;
   bool _failed = false;
+  double? _progress;
+  int _gen = 0;
+
+  bool get _shouldAutoDownload => widget.item.isImage && widget.item.size <= _autoImageBytes;
 
   @override
   void initState() {
     super.initState();
-    if (widget.item.isImage && widget.item.size <= _autoImageBytes) {
+    if (_shouldAutoDownload) {
+      // Set initial state directly without calling setState() inside initState().
+      _loading = true;
+      unawaited(_runDownload());
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant AgentFileView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.item.fileId != oldWidget.item.fileId) {
+      _gen++;
+      _file = null;
+      _failed = false;
+      _progress = null;
+      _loading = _shouldAutoDownload;
+      if (_loading) unawaited(_runDownload());
+      return;
+    }
+    if (widget.attached && !oldWidget.attached && _file == null && _failed && !_loading && _shouldAutoDownload) {
       unawaited(_ensureDownloaded());
     }
   }
@@ -922,18 +1016,46 @@ class _AgentFileViewState extends State<_AgentFileView> {
   Future<File?> _ensureDownloaded() async {
     if (_file != null && await _file!.exists()) return _file;
     if (_loading) return null;
+    if (!mounted) return null;
     setState(() {
       _loading = true;
       _failed = false;
+      _progress = null;
     });
-    final file = await widget.onDownload(widget.item);
-    if (!mounted) return file;
+    return _runDownload();
+  }
+
+  Future<File?> _runDownload() async {
+    final gen = ++_gen;
+    File? file;
+    try {
+      file = await widget.onDownload(
+        widget.item,
+        onProgress: (received, total) {
+          if (!mounted || gen != _gen || !_loading) return;
+          final next = total > 0 ? (received / total).clamp(0.0, 1.0) : null;
+          if (next != null && (_progress == null || (next - _progress!).abs() >= 0.02 || next >= 1.0)) {
+            setState(() => _progress = next);
+          }
+        },
+      );
+    } catch (_) {
+      file = null;
+    }
+    if (!mounted || gen != _gen) return file;
     setState(() {
       _file = file;
       _loading = false;
       _failed = file == null;
+      _progress = null;
     });
     return file;
+  }
+
+  String _loadingLabel(L10n l10n) {
+    final p = _progress;
+    if (p == null || p <= 0) return l10n.agentsFileLoading;
+    return '${l10n.agentsFileLoading} ${(p * 100).round()}%';
   }
 
   Future<void> _shareFile() async {
@@ -1019,9 +1141,16 @@ class _AgentFileViewState extends State<_AgentFileView> {
                       ? Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2)),
+                            SizedBox(
+                              width: 20,
+                              height: 20,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                value: _progress != null && _progress! > 0 ? _progress : null,
+                              ),
+                            ),
                             const SizedBox(height: 8),
-                            Text(l10n.agentsFileLoading, style: theme.textTheme.labelSmall),
+                            Text(_loadingLabel(l10n), style: theme.textTheme.labelSmall),
                           ],
                         )
                       : Column(
@@ -1069,7 +1198,7 @@ class _AgentFileViewState extends State<_AgentFileView> {
     final subtitleParts = [
       if (sizeText.isNotEmpty) sizeText,
       if (_loading)
-        l10n.agentsFileLoading
+        _loadingLabel(l10n)
       else if (_failed)
         l10n.agentsFileLoadFailed
       else
