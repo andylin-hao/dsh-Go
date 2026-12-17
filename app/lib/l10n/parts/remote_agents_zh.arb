@@ -1,5 +1,5 @@
 {
-  "agentsTitle": "电脑上的智能体",
+  "remoteAgentsTitle": "电脑上的智能体",
   "agentsSubtitle": "在你电脑上运行的 Claude Code、Codex、Antigravity 和 OpenCode",
   "agentsEmpty": "还没有连上能运行智能体的电脑",
   "agentsEmptyHint": "在 设置 › 手机操控 › 电脑 里打开一台，它会运行装在那里的智能体",

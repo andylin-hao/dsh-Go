@@ -50,8 +50,9 @@ class RemotePhoneTest {
         t.callStarted()
         t.callEnded(owner(t.begin()))
         // A busy agent retries for longer than the idle limit: the engine's task still idles out.
-        repeat(8) {
-            now += 30_000
+        val step = t.idleMs / 6
+        repeat(6) {
+            now += step
             t.callStarted()
             val b = t.begin(origin = claude)
             assertTrue(refusal(b) != null || t.snapshot().origin == claude)

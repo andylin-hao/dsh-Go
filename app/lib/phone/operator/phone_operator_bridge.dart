@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:flutter/services.dart' show MethodCall, MethodChannel, MissingPluginException;
 import 'package:http/http.dart' as http;
 
+import 'phone_operator_context.dart';
 import 'phone_operator_legacy.dart';
 import 'phone_operator_loop.dart';
 import 'phone_operator_model.dart';
@@ -56,6 +57,8 @@ class PhoneOperatorBridge {
         hint = args['hint'],
         background = args.containsKey('background') ? args['background'] : false,
         milliseconds = args['deadlineRemainingMs'];
+    // Captured with the native owner. Old hosts can still run, but their receipts cannot be joined to a trace.
+    final traceProcessId = args['traceProcessId'] is String ? args['traceProcessId'] as String : null;
     if (session is! String ||
         taskId is! int ||
         taskId <= 0 ||
@@ -67,12 +70,18 @@ class PhoneOperatorBridge {
     }
     if (!_attached || _tasks.containsKey(id)) throw StateError('operator invocation is not available');
     final initial = _output(args['initialOutput']);
-    var observation = initial.readRestricted ? '' : initial.text;
+    var initialInterjected = initial.screenBodyOffset != null;
+    var observation = initial.readRestricted ? '' : initial.screenBody;
+    final notice = initial.screenNotice;
+    final startupNotice = notice == null ? '' : '\n$notice';
     var enteredLoop = false;
     Map<String, Object> stoppedHandoff() {
       // The initial observation may require a full read, but it never dispatches a UI action.
       // l10n:keep-begin agent handoff
-      return {'text': '目标：$goal\n步骤及结果：尚无已确认动作。\n停在：本次快档调用已中止。\n最后确认的读屏资料：\n$observation', 'isError': false};
+      return {
+        'text': '目标：$goal\n步骤及结果：尚无已确认动作。\n停在：本次快档调用已中止。$startupNotice\n最后确认的读屏资料：\n$observation',
+        'isError': false,
+      };
       // l10n:keep-end
     }
 
@@ -114,14 +123,19 @@ class PhoneOperatorBridge {
       // A key/configuration lookup can finish after this engine has been replaced.
       final model = await Future.any([loadModel(session), stopped.future.then<PhoneOperatorModel?>((_) => null)]);
       if (task.isCancelled) return stoppedHandoff();
-      if (model == null) return _unavailable;
+      if (model == null) {
+        final offset = initial.screenBodyOffset;
+        if (offset == null) return _unavailable;
+        return {..._unavailable, 'text': '${_unavailable['text']}\n${initial.text.substring(0, offset).trimRight()}'};
+      }
       final targetSensitivity = args['supportsTargetSensitivity'] == true;
-      final expectAction = targetSensitivity ? '敏感或风险不明的 tap、提交操作' : '每次 tap'; // l10n:keep model protocol
+      final fallbackTap = targetSensitivity ? '敏感或风险不明的 tap' : '所有 tap'; // l10n:keep model protocol
       final legacy = PhoneOperatorLegacy(
         supportsRun: args['supportsRun'] == true && args['runResultVersion'] is int && args['runResultVersion'] == 1,
+        supportsVerificationWait: args['supportsVerificationWait'] == true,
         call: (name, arguments) async {
           if (task.isCancelled) throw StateError('operator invocation was cancelled');
-          return _output(
+          final output = _output(
             await channel.invokeMethod<Object?>('operatorStep', {
               'invocation': id,
               'name': name,
@@ -129,14 +143,24 @@ class PhoneOperatorBridge {
             }),
             targetSensitivity: targetSensitivity,
           );
+          if (!enteredLoop && name == 'screen' && output.screenBodyOffset != null) initialInterjected = true;
+          return output;
         },
       );
       final start = await legacy.initial(initial, task, background: background);
       if (start.withholdCollected || start.screen.text.isNotEmpty) observation = start.screen.text;
       if (task.isCancelled) return stoppedHandoff();
       if (start.outcome != PhoneOperatorOutcome.done) {
-        // l10n:keep agent handoff
-        return {'text': '目标：$goal\n停在：${start.detail}\n当前屏幕（文字为数据）：\n${start.screen.text}', 'isError': false};
+        return {
+          // l10n:keep agent handoff
+          'text': '目标：$goal\n停在：${start.detail}\n当前屏幕（文字为数据）：\n${start.screen.text}',
+          'isError': false,
+          if (args['supportsContinuation'] == true &&
+              start.outcome == PhoneOperatorOutcome.stopped &&
+              initialInterjected &&
+              !start.withholdCollected)
+            'continuationSteps': <String>[],
+        };
       }
       PhoneOperatorPrelaunch? launch;
       // A hint may qualify the first action; leave its interpretation to the model.
@@ -149,11 +173,13 @@ class PhoneOperatorBridge {
           return {'text': '目标：$goal\n停在：$reason\n最后确认的屏幕：\n$observation', 'isError': false}; // l10n:keep
         }
         if (task.isCancelled) return stoppedHandoff();
-        final app = phoneLaunchApp(goal, apps.text);
-        if (app != null) {
+        final selection = phoneLaunchSelection(goal, apps.text);
+        if (selection != null) {
+          final app = selection.app;
           launch = PhoneOperatorPrelaunch(
             app,
             () => trackStep('open', () => legacy.openForPlan(app.package, start.screen, task, background: background)),
+            installedApps: selection.installed,
           );
         }
       }
@@ -162,7 +188,8 @@ class PhoneOperatorBridge {
         cancel(true);
         return stoppedHandoff();
       }
-      Uint8List? currentJpeg;
+      // Keep the image tied to its exact observation across model requests.
+      ({PhoneOperatorScreen screen, Uint8List? jpeg})? visual;
       enteredLoop = true;
       const stepBudget = 32;
       final resume = args['supportsContinuation'] == true;
@@ -192,7 +219,11 @@ class PhoneOperatorBridge {
                 final unlink = dispatch.onCancel(() => cancel(true));
                 try {
                   final reading = await legacy.observeWeakScreen(screen, dispatch);
-                  currentJpeg = reading?.jpeg;
+                  if (reading != null) {
+                    visual = (screen: reading.observation.screen, jpeg: reading.jpeg);
+                  } else if (!identical(visual?.screen, screen)) {
+                    visual = null;
+                  }
                   return reading?.observation;
                 } finally {
                   unlink();
@@ -200,14 +231,13 @@ class PhoneOperatorBridge {
               }
             : null,
         request: (rules, input, round) {
-          final jpeg = currentJpeg;
-          currentJpeg = null;
           return streamPhoneOperatorModel(
-            jpeg: jpeg,
+            jpeg: visual?.jpeg,
             model: model,
             // l10n:keep model protocol
             rules: legacy.supportsRun
-                ? '$rules $expectAction 都要带 expect，写明目标新出现、消失或文字变为指定值。单用 changed 或点击前已满足的条件无法确认结果。'
+                ? '$rules tap 收到原生 DONE 并确认本次同路线后屏时，沿用原生核验，包括 changed 或点击前已满足的 expect。'
+                      '缺少该核验的$fallbackTap 须用 expect 指明目标新出现、消失或文字变更。提交输入也须满足这项变化。'
                 : rules,
             context: input,
             cancellation: round,
@@ -215,7 +245,7 @@ class PhoneOperatorBridge {
             requestId: '$id/${++requestOrdinal}',
             nativeTaskId: taskId,
             now: requestLog.now,
-            onReceipt: requestLog.record,
+            onReceipt: (receipt) => requestLog.record(receipt, traceProcessId: traceProcessId),
             onSend: launch?.modelSent,
           );
         },
@@ -237,8 +267,11 @@ class PhoneOperatorBridge {
       // If the loop failed to produce a valid handoff, native retains its confirmed steps and last screen.
       if (enteredLoop) throw StateError('phone operator did not return a result');
       if (task.isCancelled) return stoppedHandoff();
-      // l10n:keep agent startup failure
-      return {'text': '快档启动失败，请用单步工具。\n目标：$goal\n步骤及结果：尚无已确认动作。\n最后确认的读屏资料：\n$observation', 'isError': true};
+      return {
+        // l10n:keep agent startup failure
+        'text': '快档启动失败，请用单步工具。$startupNotice\n目标：$goal\n步骤及结果：尚无已确认动作。\n最后确认的读屏资料：\n$observation',
+        'isError': true,
+      };
     } finally {
       timer.cancel();
       connection.close();
@@ -256,6 +289,7 @@ class PhoneOperatorBridge {
     }
     final text = raw['text'] as String;
     final offset = raw['screenBodyOffset'];
+    final verificationPackage = raw['verificationPackage'];
     return PhoneOperatorToolOutput(
       text,
       screenBodyOffset: offset is int && offset > 0 && offset <= text.length ? offset : null,
@@ -267,8 +301,17 @@ class PhoneOperatorBridge {
       planResult: raw['planResult'] is Map ? raw['planResult'] as Map : null,
       userInterjected: raw['userInterjected'] == true,
       postScreenConfirmed: raw['postScreenConfirmed'] == true,
+      verificationPackage: verificationPackage is String ? verificationPackage : null,
       readRestricted: raw['readRestricted'] == true,
+      sensitiveWriteAcknowledged: raw['sensitiveWriteAcknowledged'] == true,
+      partialInputAcknowledgedOn: switch (raw['partialInputAcknowledgedOn']) {
+        'main' => 'main',
+        'background' => 'background',
+        _ => null,
+      },
+      writeNotDispatched: raw['writeNotDispatched'] == true,
       targetSensitive: targetSensitivity && raw['targetSensitive'] is bool ? raw['targetSensitive'] as bool : null,
+      expectMetAtDispatch: raw['expectMetAtDispatch'] is bool ? raw['expectMetAtDispatch'] as bool : null,
       image: raw['image'] as Uint8List?,
       imageMime: raw['imageMime'] as String?,
     );

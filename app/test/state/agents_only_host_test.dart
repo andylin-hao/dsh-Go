@@ -30,8 +30,10 @@ void main() {
     addTearDown(c.dispose);
     final sub = c.listen(agentsOnlyHostProvider(h), (_, _) {});
     addTearDown(sub.close);
-    // Only an SSH host's link status is read at all.
-    if (h.kind == HostKind.ssh) await c.read(hostLinkStatusProvider(h).future);
+    // Only an SSH host's link status is read when an agents computer is attached.
+    if (h.kind == HostKind.ssh && computers.containsKey(h.id)) {
+      await c.read(hostLinkStatusProvider(h).future);
+    }
     return c.read(agentsOnlyHostProvider(h));
   }
 

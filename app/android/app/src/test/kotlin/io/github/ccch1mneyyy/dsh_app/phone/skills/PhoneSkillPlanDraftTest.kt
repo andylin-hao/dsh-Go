@@ -104,6 +104,47 @@ class PhoneSkillPlanDraftTest {
         assertNotNull(store.list().drafts.single().script)
     }
 
+    @Test fun successfulRunDrainsWithoutPrivateLocalActionReceipts() {
+        val epoch = start()
+        val (plan, result) = execute(List(3) { PlanAction.Tap(next) }, record = false)
+        val local = LocalActionResult("Close private_customer_4821", PlanOutcome.DONE, true,
+            PlanSelector.Literal(viewId = "example:id/private_customer_4821", role = "button"), app, cursor())
+        physical(PlanAction.Tap(local.resolved!!))
+        val native = result.copy(steps = result.steps.dropLast(1) + result.steps.last().copy(localActions = listOf(local)))
+        runs.recordPlan(owner, plan, native, 0, cursor())
+        val drained = drain(epoch)
+        assertTrue(drained.planCoverageComplete)
+        assertEquals(4, drained.trace.steps.size)
+        val record = drained.plans.single()
+        assertNull(record.rejection)
+        assertTrue(record.result.steps.all { it.localActions.isEmpty() })
+        val bound = record.script!!.bind(emptyMap())
+        assertEquals(3, bound.steps.size)
+        assertTrue(bound.steps.all { !it.optional && it.expect == PlanCondition.App(app) })
+        assertSame(local, native.steps.last().localActions.single())
+        assertEquals("example:id/private_customer_4821", native.steps.last().localActions.single().resolved!!.viewId)
+    }
+
+    @Test fun stoppedRunDrainsWithoutPrivateLocalActionReceipts() {
+        val epoch = start()
+        val (plan, result) = execute(List(3) { PlanAction.Tap(next) }, outcome = PlanOutcome.STOPPED, record = false)
+        val local = LocalActionResult("Close private_customer_4821", PlanOutcome.DONE, true,
+            PlanSelector.Literal(viewId = "example:id/private_customer_4821", role = "button"), app, cursor())
+        physical(PlanAction.Tap(local.resolved!!))
+        val native = result.copy(steps = result.steps.dropLast(1) + result.steps.last().copy(localActions = listOf(local)))
+        runs.recordPlan(owner, plan, native, 0, cursor())
+        val drained = drain(epoch, "user-stop")
+        assertTrue(drained.planCoverageComplete)
+        assertEquals(4, drained.trace.steps.size)
+        val record = drained.plans.single()
+        assertEquals(PhoneSkillScriptCompiler.Reason.UNSUCCESSFUL_RUN, record.rejection)
+        assertNull(record.script)
+        assertTrue(record.result.steps.all { it.localActions.isEmpty() })
+        assertSame(local, native.steps.last().localActions.single())
+        assertEquals(PlanOutcome.STOPPED, native.outcome)
+        assertEquals("example:id/private_customer_4821", native.steps.last().localActions.single().resolved!!.viewId)
+    }
+
     @Test fun theExistingDraftPathStoresFreshFactsOnlyForTheObservedApplications() {
         val store = store()
         val epoch = start()
@@ -135,7 +176,7 @@ class PhoneSkillPlanDraftTest {
     @Test fun ineligibleDraftsDoNotQueryCurrentApplications() {
         val store = store()
         val epoch = start()
-        execute(List(2) { PlanAction.Tap(next) })
+        execute(listOf(PlanAction.Read))
         val service = PhoneSkillService(runs, { true }, {}, { true }, { "Draft a procedure" }, {}, {
             error("No learning-eligible task")
         })
@@ -184,17 +225,22 @@ class PhoneSkillPlanDraftTest {
         assertNull(draft(store(), epoch, drained)!!.script)
     }
 
-    @Test fun finalUserInterventionPreventsDraftingAfterOtherwiseSuccessfulRuns() {
+    @Test fun aContinuedHandoffMakesAnOtherwiseCoveredPlanTextOnly() {
         val epoch = start()
         execute(List(3) { PlanAction.Tap(next) })
-        assertFalse(trace.snapshot(owner)!!.canDraft)
-        trace.userIntervened(owner)
+        trace.handoffRequested(owner)
+        trace.handoffContinued(owner)
         val drained = drain(epoch)
+        assertTrue(drained.planCoverageComplete)
         assertFalse(drained.trace.canDraft)
-        assertNull(draft(store(), epoch, drained))
+        assertEquals("void", drained.outcome)
+        assertNull(requireNotNull(draft(store(), epoch, drained)).script)
     }
 
-    @Test fun compilingEligibilityDoesNotRelaxTheExistingThreeActionLearningThreshold() {
+    @Test fun shortPlansProduceOnlyReviewableTextEvenWhenTheScriptCompilerCouldHandleThem() {
+        val textOnly = PhoneSkillService(runs, { true }, {}, { true }, { "Draft a procedure" }, {}, {
+            error("Text-only drafts must not query app metadata for replay")
+        })
         for (count in 1..2) {
             val epoch = start()
             execute(List(count) { PlanAction.Tap(next) })
@@ -204,7 +250,11 @@ class PhoneSkillPlanDraftTest {
             assertTrue(drained.planCoverageComplete)
             assertTrue(PhoneSkillScriptCompiler.compilePrepared(drained.trace, drained.plans) is
                 PhoneSkillScriptCompiler.Result.Ready)
-            assertNull(draft(store(), epoch, drained))
+            val store = store()
+            val pending = requireNotNull(draft(store, epoch, drained, textOnly))
+            assertNull(pending.script)
+            assertTrue(store.list().skills.isEmpty())
+            store.discard(pending.id)
         }
     }
 
@@ -254,21 +304,22 @@ class PhoneSkillPlanDraftTest {
             override val size = 1
             override fun get(index: Int): PlanStep {
                 entered.countDown()
-                check(release.await(2, TimeUnit.SECONDS))
+                release.await()
                 return PlanStep(PlanAction.Read, PlanCondition.App(app))
             }
         })
         val result = PhonePlanResult(PlanOutcome.DONE, steps = listOf(PlanStepResult(1, "read",
             packageAfter = app, satisfiedExpect = PlanCondition.App(app))))
         val future = CompletableFuture.runAsync { runs.recordPlan(owner, delayed, result, 3, 3) }
-        try {
+        val drained = try {
             assertTrue(entered.await(2, TimeUnit.SECONDS))
             val drained = drain(epoch)
             assertTrue(drained.trace.canDraft)
             assertEquals(1, drained.plans.size)
             assertFalse(drained.planCoverageComplete)
-            assertNull(draft(store(), epoch, drained)!!.script)
+            drained
         } finally { release.countDown(); future.get(2, TimeUnit.SECONDS) }
+        assertNull(draft(store(), epoch, drained)!!.script)
     }
 
     @Test fun aProjectionExceptionCannotLeaveTheEarlierSuccessfulPrefixExecutable() {

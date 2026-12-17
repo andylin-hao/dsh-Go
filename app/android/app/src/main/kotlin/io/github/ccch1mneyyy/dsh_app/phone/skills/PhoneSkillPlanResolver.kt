@@ -19,11 +19,12 @@ internal object PhoneSkillPlanResolver {
 
     fun resolve(name: String, params: Map<String, Any?>, owner: PhoneTasks.Owner,
                 runs: PhoneSkillRuns, worker: Worker, onPrepared: ((PhonePlan) -> Unit)? = null): Either<String, PhonePlan> =
-        resolve(name, params, owner, runs, worker, { emptyList() }, onPrepared)
+        resolve(name, params, owner, runs, worker, { emptyList() }, onPrepared = onPrepared)
 
     fun resolve(name: String, params: Map<String, Any?>, owner: PhoneTasks.Owner,
                 runs: PhoneSkillRuns, worker: Worker,
                 currentApps: (Set<String>) -> List<PhoneSkillScript.App>,
+                onStateChange: ((PhoneSkillOrigin, PhoneSkillResult) -> Unit)? = null,
                 onPrepared: ((PhonePlan) -> Unit)?): Either<String, PhonePlan> {
         val invocation = PlanInvocation()
         try {
@@ -34,8 +35,17 @@ internal object PhoneSkillPlanResolver {
                         var use: PhoneSkillRuns.ScriptUse? = null
                         invocation.attach(begin = { use = runs.beginScript(owner, ready.readStamp) }, finish = { result ->
                             runs.finishScript(use)
+                            ready.prepareRepair(runs, use, result)
                             worker.complete { current ->
-                                if (current) ready.settle(result) else ready.closeWithoutAccounting()
+                                if (current) {
+                                    val settled = ready.settle(result)
+                                    runs.confirmScriptAccounting(use, !settled.accountingUncertain)
+                                    val originalUse = use
+                                    if (originalUse?.accountingConfirmed == true) settled.stateChange?.let { change ->
+                                        onStateChange?.invoke(PhoneSkillOrigin(originalUse.key.session,
+                                            originalUse.owner.taskId), change)
+                                    }
+                                } else ready.closeWithoutAccounting()
                             }
                         })
                         val plan = ready.plan.attachInvocation(invocation).attachSkillContext(ready.skillContext())

@@ -2,8 +2,10 @@
 
 import 'package:flutter/material.dart';
 
+import '../../../feel/feel.dart';
 import '../../../l10n/l10n.dart';
 import '../../../state/session_attention_state.dart';
+import '../../common/pressable.dart';
 import '../../common/status_dot.dart';
 import '../../theme/app_icons.dart';
 import '../../theme/theme.dart';
@@ -85,67 +87,76 @@ class SessionTile extends StatelessWidget {
       if (pending == null && !running && unread) l10n.shellUnread,
       if (pinned) l10n.shellPinned,
     ].join(l10n.shellSemanticsSeparator);
+    // Touch and screen reader alike. Felt here: InkWell's own feedback is off for the long press.
+    final tap = feelTap(onTap);
+    final press = feelPress(onLongPress);
     return Semantics(
       selected: highlighted,
       checked: selecting ? selected : null,
       label: label,
       button: true,
-      onTap: onTap,
-      onLongPress: onLongPress,
+      onTap: tap,
+      onLongPress: press,
       excludeSemantics: true,
-      child: Material(
-        type: MaterialType.transparency,
-        child: InkWell(
-          onTap: onTap,
-          onLongPress: onLongPress,
-          customBorder: shape,
-          // Ink (not a container's decoration), so the splash draws over the
-          // fill; the fill fades in and out.
-          child: TweenAnimationBuilder<double>(
-            tween: Tween(end: highlighted ? 1 : 0),
-            duration: AppMotion.of(context, AppMotion.quick),
-            curve: AppMotion.std,
-            builder: (context, t, child) {
-              final fill = sessionSelectionColor(context);
-              return Ink(
-                decoration: ShapeDecoration(
-                  color: fill.withValues(alpha: fill.a * t),
-                  shape: shape,
-                ),
-                height: height,
-                padding: EdgeInsets.only(left: 10 + indent, right: 10),
-                child: child,
-              );
-            },
-            child: Row(
-              children: [
-                _CheckSlot(selecting: selecting, selected: selected),
-                Expanded(
-                  child: Text(
-                    title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.bodyLarge?.copyWith(
-                      fontSize: 15,
-                      height: 1.4,
-                      color: scheme.onSurface,
-                      fontWeight: current && !selecting ? FontWeight.w600 : FontWeight.w400,
+      child: Pressable(
+        scale: 0.985,
+        behavior: HitTestBehavior.translucent,
+        child: Material(
+          type: MaterialType.transparency,
+          child: InkWell(
+            onTap: tap,
+            onLongPress: press,
+            // The long press is felt above; InkWell's own would buzz a second time.
+            enableFeedback: press == null,
+            customBorder: shape,
+            // Ink (not a container's decoration), so the splash draws over the
+            // fill; the fill fades in and out.
+            child: TweenAnimationBuilder<double>(
+              tween: Tween(end: highlighted ? 1 : 0),
+              duration: AppMotion.of(context, AppMotion.quick),
+              curve: AppMotion.std,
+              builder: (context, t, child) {
+                final fill = sessionSelectionColor(context);
+                return Ink(
+                  decoration: ShapeDecoration(
+                    color: fill.withValues(alpha: fill.a * t),
+                    shape: shape,
+                  ),
+                  height: height,
+                  padding: EdgeInsets.only(left: 10 + indent, right: 10),
+                  child: child,
+                );
+              },
+              child: Row(
+                children: [
+                  _CheckSlot(selecting: selecting, selected: selected),
+                  Expanded(
+                    child: AnimatedDefaultTextStyle(
+                      duration: AppMotion.of(context, AppMotion.quick),
+                      curve: AppMotion.std,
+                      style: theme.textTheme.bodyLarge!.copyWith(
+                        fontSize: 15,
+                        height: 1.4,
+                        color: scheme.onSurface,
+                        fontWeight: current && !selecting ? FontWeight.w600 : FontWeight.w400,
+                      ),
+                      child: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis),
                     ),
                   ),
-                ),
-                if (pinned) ...[
-                  const SizedBox(width: 8),
-                  Icon(AppIcons.pinActive, size: 14, color: colors.textTertiary),
+                  if (pinned) ...[
+                    const SizedBox(width: 8),
+                    Icon(AppIcons.pinActive, size: 14, color: colors.textTertiary),
+                  ],
+                  AnimatedSwitcher(
+                    duration: AppMotion.of(context, AppMotion.quick),
+                    layoutBuilder: (current, previous) =>
+                        Stack(alignment: Alignment.centerRight, children: [...previous, ?current]),
+                    child: marker == null
+                        ? const SizedBox.shrink(key: ValueKey('none'))
+                        : Padding(key: marker.key, padding: const EdgeInsets.only(left: 10), child: marker),
+                  ),
                 ],
-                AnimatedSwitcher(
-                  duration: AppMotion.of(context, AppMotion.quick),
-                  layoutBuilder: (current, previous) =>
-                      Stack(alignment: Alignment.centerRight, children: [...previous, ?current]),
-                  child: marker == null
-                      ? const SizedBox.shrink(key: ValueKey('none'))
-                      : Padding(key: marker.key, padding: const EdgeInsets.only(left: 10), child: marker),
-                ),
-              ],
+              ),
             ),
           ),
         ),

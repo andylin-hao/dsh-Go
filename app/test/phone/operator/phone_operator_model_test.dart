@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:dsh_client/dsh_client.dart' show ProviderApi;
+import 'package:dsh_app/phone/operator/phone_operator_context.dart';
 import 'package:dsh_app/phone/operator/phone_operator_loop.dart';
 import 'package:dsh_app/phone/operator/phone_operator_model.dart';
 import 'package:dsh_app/phone/operator/phone_operator_receipts.dart';
@@ -76,6 +77,61 @@ http.StreamedResponse _events(List<Object> events) =>
     http.StreamedResponse(Stream.fromIterable(events.map(_event)), 200);
 
 void main() {
+  test('each model protocol reserves 2000 output tokens for the streamed plan', () {
+    for (final (protocol, field) in [
+      (ProviderApi.anthropicMessages, 'max_tokens'),
+      (ProviderApi.openaiCompletions, 'max_completion_tokens'),
+      (ProviderApi.openaiResponses, 'max_output_tokens'),
+    ]) {
+      expect(_model(protocol).body('rules', 'screen')[field], 2000, reason: protocol.name);
+    }
+  });
+
+  test('a round expiring while the model prepares the request starts no HTTP request', () async {
+    const budget = Duration(seconds: 10);
+    var elapsed = Duration.zero;
+    final client = _Client(Future.value(_events(['[DONE]'])));
+    final receipts = <PhoneOperatorRequestReceipt>[];
+    final cancellations = <bool>[];
+    var sends = 0;
+    final result = await runPhoneOperator(
+      goal: 'read',
+      initialScreen: PhoneOperatorScreen('[1] row'),
+      cancellation: PhoneOperatorCancellation(),
+      maxSteps: 1,
+      timeBudget: budget,
+      now: () => elapsed,
+      execute: (_, _, _) => throw StateError('unexpected step'),
+      request: (rules, input, round) {
+        round.onCancel(() {
+          cancellations.add(round.isCancelled);
+          round.cancel();
+        });
+        return streamPhoneOperatorModel(
+          model: _model(ProviderApi.openaiCompletions),
+          rules: rules,
+          context: input,
+          cancellation: round,
+          clientFactory: () {
+            elapsed = budget;
+            return client;
+          },
+          requestId: 'deadline/1',
+          nativeTaskId: 1,
+          onSend: () => sends++,
+          onReceipt: receipts.add,
+        );
+      },
+    );
+    expect(client.sent.isCompleted, isFalse);
+    expect(sends, 0);
+    expect(receipts, isEmpty);
+    expect(cancellations, [true]);
+    expect(client.closed, isTrue);
+    expect(result.completed, isFalse);
+    expect(result.reason, contains('时间预算'));
+  });
+
   test('prelaunch is notified after send starts without waiting for response headers', () async {
     for (final failSynchronously in [false, true]) {
       final response = Completer<http.StreamedResponse>();
@@ -325,6 +381,96 @@ void main() {
         ]),
       );
     }
+  });
+
+  test('Messages rejects text from a closed block and still accepts distinct or unindexed blocks', () async {
+    Map<String, Object?> delta(int? i) => {
+      'type': 'content_block_delta',
+      'index': ?i,
+      'delta': {'type': 'text_delta', 'text': 'next'},
+    };
+    const stop = {'type': 'content_block_stop', 'index': 0};
+    const finish = {
+      'type': 'message_delta',
+      'delta': {'stop_reason': 'end_turn'},
+    };
+    const end = {'type': 'message_stop'};
+    Stream<String> decode(List<Object> events) =>
+        _stream(_Client(Future.value(_events(events))), ProviderApi.anthropicMessages);
+    for (final event in [
+      delta(0),
+      {
+        'type': 'content_block_start',
+        'index': 0,
+        'content_block': {'type': 'text', 'text': 'late'},
+      },
+    ]) {
+      await expectLater(
+        decode([delta(0), stop, event, finish, end]),
+        emitsInOrder([
+          'next',
+          emitsError(isA<PhoneOperatorModelError>().having((e) => e.code, 'code', 'invalid_response')),
+          emitsDone,
+        ]),
+      );
+    }
+    expect(await decode([delta(0), stop, delta(1), delta(null), finish, end]).toList(), ['next', 'next', 'next']);
+  });
+
+  test('Responses text and part finalizers close only that part, and an item finalizer closes the item', () async {
+    const part = {'item_id': 'a', 'output_index': 0, 'content_index': 0};
+    const itemDone = {
+      'type': 'response.output_item.done',
+      'output_index': 0,
+      'item': {'id': 'a'},
+    };
+    const end = {
+      'type': 'response.completed',
+      'response': {'status': 'completed'},
+    };
+    Map<String, Object?> delta(Map<String, Object?> key) => {
+      'type': 'response.output_text.delta',
+      ...key,
+      'delta': 'next',
+    };
+    Stream<String> decode(List<Object> events) =>
+        _stream(_Client(Future.value(_events(events))), ProviderApi.openaiResponses);
+    for (final terminal in ['response.output_text.done', 'response.content_part.done']) {
+      final close = {'type': terminal, ...part};
+      await expectLater(
+        decode([delta(part), close, delta(part), end]),
+        emitsInOrder([
+          'next',
+          emitsError(isA<PhoneOperatorModelError>().having((e) => e.code, 'code', 'invalid_response')),
+          emitsDone,
+        ]),
+      );
+      expect(
+        await decode([
+          close,
+          delta({...part, 'content_index': 1}),
+          end,
+        ]).toList(),
+        ['next'],
+      );
+    }
+    await expectLater(
+      decode([
+        itemDone,
+        delta({...part, 'content_index': 2}),
+        end,
+      ]),
+      emitsError(isA<PhoneOperatorModelError>().having((e) => e.code, 'code', 'invalid_response')),
+    );
+    expect(
+      await decode([
+        itemDone,
+        delta({'item_id': 'b', 'output_index': 1, 'content_index': 0}),
+        delta({}),
+        end,
+      ]).toList(),
+      ['next', 'next'],
+    );
   });
 
   test('Responses only completes at a completed response event', () async {

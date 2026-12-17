@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'phone_operator_context.dart';
+import 'phone_operator_element.dart';
 import 'phone_operator_loop.dart';
 import 'phone_operator_plan.dart';
 
@@ -20,26 +21,38 @@ class PhoneOperatorToolOutput {
     this.userInterjected = false,
     this.postScreenConfirmed = false,
     this.readRestricted = false,
+    this.sensitiveWriteAcknowledged = false,
+    this.partialInputAcknowledgedOn,
+    this.writeNotDispatched = false,
     this.screenBodyOffset,
     this.targetSensitive,
+    this.expectMetAtDispatch,
+    this.verificationPackage,
   });
   final String text;
   final bool isError;
   final Uint8List? image;
-  final String? imageMime, openedPackage;
+  final String? imageMime, openedPackage, verificationPackage;
   final Map<Object?, Object?>? planResult;
   final bool userInterjected, postScreenConfirmed, readRestricted;
-  final bool? targetSensitive;
+  final bool sensitiveWriteAcknowledged, writeNotDispatched;
+  final String? partialInputAcknowledgedOn;
+  final bool? targetSensitive, expectMetAtDispatch;
   final List<String> userInterjections;
   String get directNotice => userInterjections.map((text) => '用户插话：「$text」').join('\n\n'); // l10n:keep native receipt
   final int? screenBodyOffset;
+
+  // A successful native SCREEN can attest the UTF-16 boundary after its queued user notices.
+  String get screenBody => text.substring(screenBodyOffset ?? 0);
+  String? get screenNotice => screenBodyOffset == null ? null : text.substring(0, screenBodyOffset).trimRight();
 }
 
-/// The callback executes one existing native tool under the enclosing task's owner.
+/// The callback executes one native operation under the enclosing task's owner.
 class PhoneOperatorLegacy {
   PhoneOperatorLegacy({
     required this.call,
     this.supportsRun = false,
+    this.supportsVerificationWait = false,
     Duration Function()? now,
     Future<void> Function(Duration)? sleep,
   }) : _sleep = sleep ?? Future<void>.delayed {
@@ -48,6 +61,7 @@ class PhoneOperatorLegacy {
   }
 
   final bool supportsRun;
+  final bool supportsVerificationWait;
   final Future<PhoneOperatorToolOutput> Function(String tool, Map<String, Object?> args) call;
   late final Duration Function() _now;
   final Future<void> Function(Duration) _sleep;
@@ -79,21 +93,23 @@ class PhoneOperatorLegacy {
       );
     }
     final notice = output.userInterjected || output.text.startsWith('用户插话：「');
-    // A queued multiline user message (or driver error) can itself contain a complete-looking screen.
-    final frame = notice || output.isError ? null : _Frame.parse(output.text, fromRead: true);
+    final body = output.screenBody;
+    // A quoted refusal can appear inside a real interjection on an ordinary failed read.
+    final restricted = output.readRestricted || !output.isError && _protectedScreen(body);
+    // Only the native offset separates a queued message from this public read.
+    final frame = output.isError || notice && (output.screenBodyOffset == null || restricted)
+        ? null
+        : _Frame.parse(notice ? body : output.text, fromRead: true);
     final sameRoute = frame != null && frame.id.startsWith('b') == background;
     final observed = sameRoute ? frame : PhoneOperatorScreen('');
-    // A quoted refusal can appear inside a real interjection on an ordinary failed read.
-    final restricted =
-        output.readRestricted ||
-        !output.isError && _protectedScreen(output.text.substring(output.screenBodyOffset ?? 0));
     if (notice || output.isError || restricted) {
       return (
         observation: PhoneOperatorStepResult(
           PhoneOperatorOutcome.stopped,
-          !restricted && frame == null ? current : observed,
+          !restricted && !sameRoute ? current : observed,
           detail: output.text,
           withholdCollected: restricted,
+          sourceReadDenied: output.readRestricted,
         ),
         jpeg: null,
       );
@@ -121,8 +137,10 @@ class PhoneOperatorLegacy {
     PhoneOperatorCancellation task, {
     bool background = false,
   }) async {
-    final last = PhoneOperatorScreen(output.text);
-    if (task.isCancelled && !output.readRestricted) return PhoneOperatorStepResult(PhoneOperatorOutcome.stopped, last);
+    final last = PhoneOperatorScreen(output.screenBody);
+    if (task.isCancelled && !output.readRestricted) {
+      return PhoneOperatorStepResult(PhoneOperatorOutcome.stopped, last, detail: output.screenNotice ?? '');
+    }
     return _observe(output, task, last, fromRead: false, background: background);
   }
 
@@ -136,16 +154,23 @@ class PhoneOperatorLegacy {
     if (task.isCancelled) return PhoneOperatorStepResult(PhoneOperatorOutcome.stopped, before);
     // l10n:keep-begin native open result
     try {
-      final output = await call('open', {'app': package, if (background) 'background': true});
+      final output = await call('openPackage', {'app': package, if (background) 'background': true});
       final notice = output.directNotice;
       if (notice.isNotEmpty) {
         final prefix = '$notice\n\n';
         final body = output.text.startsWith(prefix) ? output.text.substring(prefix.length) : '';
         final frame = _Frame.parse(body, fromRead: true);
+        final sameRoute = frame != null && frame.id.startsWith('b') == background;
         return PhoneOperatorStepResult(
           PhoneOperatorOutcome.stopped,
-          frame != null && frame.id.startsWith('b') == background ? frame : before,
+          sameRoute ? frame : before,
           detail: notice,
+          actionConfirmed:
+              !output.isError &&
+              !output.readRestricted &&
+              output.openedPackage == package &&
+              !_protectedScreen(body) &&
+              sameRoute,
         );
       }
       // A completed native OPEN may reach Dart after cancellation. Record its own attested
@@ -159,7 +184,20 @@ class PhoneOperatorLegacy {
           if (frame.elements.isEmpty) {
             return PhoneOperatorStepResult(PhoneOperatorOutcome.done, frame, replanAfterOpen: true);
           }
-          if (!frame.partial) return PhoneOperatorStepResult(PhoneOperatorOutcome.done, frame);
+          // The exact package receipt and its post-screen are the only observations for this OPEN.
+          return PhoneOperatorStepResult(
+            PhoneOperatorOutcome.done,
+            frame,
+            openExpectationMet: (condition, requestScreen) {
+              final baseline = requestScreen is _Frame ? requestScreen : _Frame.parse(requestScreen.text);
+              if (baseline == null || baseline.id.startsWith('b') != background) return false;
+              try {
+                return _matches(condition, frame, baseline, openedPackage: package);
+              } on _StepStop {
+                return false;
+              }
+            },
+          );
         }
       }
       final result = await _observe(output, task, before, fromRead: true, background: background, legacyNotice: false);
@@ -168,7 +206,7 @@ class PhoneOperatorLegacy {
       return PhoneOperatorStepResult(
         PhoneOperatorOutcome.unknown,
         frame is _Frame && frame.id.startsWith('b') != background ? before : frame,
-        detail: '原生未确认目标应用和完整后屏，勿重试打开',
+        detail: '原生未确认目标应用和同路线后屏，勿重试打开',
       );
     } catch (_) {
       return PhoneOperatorStepResult(PhoneOperatorOutcome.unknown, before, detail: '未收到打开结果，勿重试');
@@ -196,10 +234,16 @@ class PhoneOperatorLegacy {
         PhoneOperatorScreen(''),
         detail: output.text,
         withholdCollected: true,
+        sourceReadDenied: true,
       );
     }
-    final frame = fromRead && output.isError ? null : _Frame.parse(output.text, fromRead: fromRead);
-    if (task.isCancelled) return PhoneOperatorStepResult(PhoneOperatorOutcome.stopped, frame ?? last);
+    final parsed = fromRead && output.isError ? null : _Frame.parse(output.screenBody, fromRead: fromRead);
+    final wrongRoute = parsed != null && parsed.id.startsWith('b') != background;
+    final frame = wrongRoute ? null : parsed;
+    final notice = output.screenNotice;
+    if (task.isCancelled || notice != null) {
+      return PhoneOperatorStepResult(PhoneOperatorOutcome.stopped, frame ?? last, detail: notice ?? '');
+    }
     // SafetyGate can replace an entire screen with a short native refusal, including after a successful action.
     if (legacyNotice && output.text.startsWith('用户插话：「')) {
       // Every queued interjection is drained into this receipt. A message can
@@ -239,7 +283,7 @@ class PhoneOperatorLegacy {
       ); // l10n:keep
     }
     if (frame != null) return PhoneOperatorStepResult(PhoneOperatorOutcome.done, frame);
-    if (fromRead) {
+    if (fromRead || wrongRoute || _ambiguousHeaders(const LineSplitter().convert(output.text))) {
       return PhoneOperatorStepResult(PhoneOperatorOutcome.unknown, last, detail: '未取得完整的当前屏幕'); // l10n:keep
     }
     return _read(task, last, background: background);
@@ -261,7 +305,7 @@ class PhoneOperatorLegacy {
         detail: '读屏失败；所附为上次读屏，已完成的动作勿重试',
       ); // l10n:keep
     }
-    return _observe(output, task, last, fromRead: true);
+    return _observe(output, task, last, fromRead: true, background: background);
   }
 
   Future<PhoneOperatorStepResult> execute(
@@ -274,19 +318,37 @@ class PhoneOperatorLegacy {
     if (before == null) {
       return PhoneOperatorStepResult(PhoneOperatorOutcome.unknown, current, detail: '当前屏幕不完整'); // l10n:keep
     }
-    if (supportsRun) return _runOne(this, step, before, current, task);
+    if (supportsRun && (!step.verificationOnly || supportsVerificationWait)) {
+      return _runOne(this, step, before, current, task);
+    }
     final json = step.json;
     final background = before.id.startsWith('b');
     final wait = step.action == 'wait';
     // MainScreenDriver caps settling at 3000 ms and retries weak captures every 400 ms.
     // Ordinary postconditions use the already-settled native result without an added delay.
-    final limit = json['timeout_ms'] as int? ?? (wait ? 3000 : 0);
+    // A version-1 host without the private observation call must poll SCREEN only.
+    // Keep the native conditional wait default for these formerly native steps.
+    final oldRunVerification = supportsRun && step.verificationOnly && (wait || json.containsKey('expect'));
+    final limit = json['timeout_ms'] as int? ?? (oldRunVerification ? 8000 : wait ? 3000 : 0);
     final timeout = Duration(milliseconds: limit);
     var started = _now();
-    _Element? target;
+    PhoneOperatorElement? target;
     var screen = current;
     var detail = '';
     String? data;
+    var writeIssued = false;
+    Future<PhoneOperatorStepResult> unverifiedWrite() async {
+      // An older bridge cannot request fresh native consent for this retry.
+      final fresh = screen is _Frame && screen.fromRead
+          ? PhoneOperatorStepResult(PhoneOperatorOutcome.done, screen)
+          : await _read(task, screen, background: background);
+      if (fresh.outcome != PhoneOperatorOutcome.done) return fresh;
+      return PhoneOperatorStepResult(
+        PhoneOperatorOutcome.unknown,
+        fresh.screen,
+        detail: '上一步可能已执行，结果未核实。请核对当前屏幕后再继续，勿重复操作。',
+      );
+    }
     try {
       final conditions = [
         if (wait) json['until'] as Map<String, Object?>,
@@ -330,17 +392,18 @@ class PhoneOperatorLegacy {
           if (step.action != 'open') 'screen': before.id,
           if (target != null) (step.action == 'collect' ? 'list' : 'id'): target.id,
           if (step.action == 'open' && background && json.containsKey('app')) 'background': true,
-          for (final key in const ['app', 'url', 'text', 'submit', 'long', 'key', 'max_pages'])
+          for (final key in const ['app', 'url', 'text', 'submit', 'long', 'key', 'max_pages', 'until'])
             if (json.containsKey(key)) key: json[key],
           if (json.containsKey('dir')) 'direction': json['dir'],
         };
+        writeIssued = step.action != 'collect';
         final output = await call(step.action, args);
         // Native confirmation and action settling precede the condition wait.
         started = _now();
         String? interjection;
         if (step.action == 'collect' && !output.isError) {
           // PhoneCore may prepend several quoted user messages to the completed collection.
-          final header = RegExp(r'^(?:(用户插话：「[\s\S]*」)\n\n)?((收集到 \d+ 条（翻了 \d+ 页)，停下原因：[^\n]*）：)(?:\n|$)')
+          final header = RegExp(r'^(?:(用户插话：「[\s\S]*」)\n\n)?((收集到 \d+ 条（(?:读取|翻了) \d+ 页)，停下原因：[^\n]*）：)(?:\n|$)')
               .firstMatch(output.text);
           if (header != null) {
             interjection = header[1];
@@ -365,10 +428,10 @@ class PhoneOperatorLegacy {
             : PhoneOperatorStepResult(observed.outcome, observed.screen, detail: observed.detail, data: data);
       }
       final risk = json['submit'] == true || step.action == 'tap' && target?.risky == true;
-      PhoneOperatorStepResult timedOut() => PhoneOperatorStepResult(
-        risk ? PhoneOperatorOutcome.unknown : PhoneOperatorOutcome.expectFailed,
+      Future<PhoneOperatorStepResult> timedOut() async => writeIssued ? unverifiedWrite() : PhoneOperatorStepResult(
+        PhoneOperatorOutcome.expectFailed,
         screen,
-        detail: risk ? '已派发，未见预期，勿重复操作' : '当前屏幕未达到预期',
+        detail: '当前屏幕未达到预期',
         data: data,
       ); // l10n:keep
       while (true) {
@@ -376,21 +439,21 @@ class PhoneOperatorLegacy {
         if (task.isCancelled) return PhoneOperatorStepResult(PhoneOperatorOutcome.stopped, screen, data: data);
         final remaining = timeout - (_now() - started);
         final frame = screen as _Frame;
-        if (checkDeadline && frame.fromRead && remaining < Duration.zero) return timedOut();
+        if (checkDeadline && frame.fromRead && remaining < Duration.zero) return await timedOut();
         if (risk && conditions.isEmpty) {
-          return PhoneOperatorStepResult(PhoneOperatorOutcome.unknown, screen, detail: '已派发，结果不明，勿重复操作');
+          return await unverifiedWrite();
         }
         if (conditions.every((c) => _matches(c, frame, before))) {
           if (risk && !_newExpectedState(conditions.single, frame, before)) {
-            return PhoneOperatorStepResult(PhoneOperatorOutcome.unknown, screen, detail: '已派发，结果不明，勿重复操作'); // l10n:keep
+            return await unverifiedWrite(); // l10n:keep
           }
           return PhoneOperatorStepResult(PhoneOperatorOutcome.done, screen, detail: detail, data: data);
         }
-        if (remaining <= Duration.zero) return timedOut();
+        if (remaining <= Duration.zero) return await timedOut();
         const interval = Duration(milliseconds: 400);
         await _sleep(remaining < interval ? remaining : interval);
         if (task.isCancelled) return PhoneOperatorStepResult(PhoneOperatorOutcome.stopped, screen, data: data);
-        if (_now() - started > timeout) return timedOut();
+        if (_now() - started > timeout) return await timedOut();
         observed = await _read(task, screen, background: frame.id.startsWith('b'));
         if (observed.outcome != PhoneOperatorOutcome.done) {
           return observed.withholdCollected
@@ -399,6 +462,7 @@ class PhoneOperatorLegacy {
         }
       }
     } on _StepStop catch (error) {
+      if (writeIssued) return unverifiedWrite();
       return PhoneOperatorStepResult(error.outcome, screen, detail: error.detail, data: data);
     }
   }

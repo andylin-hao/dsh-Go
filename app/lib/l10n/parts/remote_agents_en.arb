@@ -1,5 +1,5 @@
 {
-  "agentsTitle": "Agents on computers",
+  "remoteAgentsTitle": "Agents on computers",
   "agentsSubtitle": "Claude Code, Codex, Antigravity and OpenCode, running on your computers",
   "agentsEmpty": "No computer that runs agents is connected",
   "agentsEmptyHint": "Turn one on in Settings › Phone control › Computers. It runs the agents installed there",

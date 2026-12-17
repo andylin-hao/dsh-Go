@@ -154,8 +154,8 @@ void main() {
 
     expect(find.byType(TavernBranchesPage), findsNothing);
     expect(find.text('切到了这条分支'), findsOneWidget);
-    // Felt as a swipe to another reply is: one light tick.
-    expect(felt, ['HapticFeedbackType.selectionClick']);
+    // The row's tap, then felt as a swipe to another reply is: one light tick.
+    expect(felt, ['HapticFeedbackType.lightImpact', 'HapticFeedbackType.selectionClick']);
     final now = (await tester.runAsync(() => tavern.path(chat)))!;
     expect(now.last.nodeId, old.nodeId);
   });
@@ -179,7 +179,7 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('tavern-branch-delete')));
     await tester.pumpAndSettle();
     expect(find.text('删掉这条分支？'), findsOneWidget);
-    expect(find.textContaining('这条分支上的 1 条消息'), findsOneWidget);
+    expect(find.textContaining('此分支及子分支共 1 条消息'), findsOneWidget);
     await tester.tap(find.widgetWithText(TextButton, '删除'));
     await tester.pumpAndSettle();
     expect(_row(old.nodeId), findsNothing);

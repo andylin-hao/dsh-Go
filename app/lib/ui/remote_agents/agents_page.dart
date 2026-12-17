@@ -30,7 +30,7 @@ class RemoteAgentsPage extends ConsumerWidget {
     final l10n = context.l10n;
     final computers = ref.watch(remoteAgentsProvider).values.toList();
     return AppPage.list(
-      title: l10n.agentsTitle,
+      title: l10n.remoteAgentsTitle,
       subtitle: Text(l10n.agentsSubtitle),
       children: [
         if (computers.isEmpty)

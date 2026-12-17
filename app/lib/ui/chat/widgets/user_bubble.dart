@@ -41,6 +41,8 @@ class UserBubble extends StatelessWidget {
     this.pendingActions = const [],
     this.onEdit,
     this.onQuote,
+    this.onTap,
+    this.stamp,
   });
 
   final String text;
@@ -62,6 +64,12 @@ class UserBubble extends StatelessWidget {
 
   /// "引用" in the long-press menu (and in 选择文字); null leaves it out.
   final ValueChanged<String>? onQuote;
+
+  /// A tap on the bubble (its text or its padding); the list opens [stamp].
+  final VoidCallback? onTap;
+
+  /// The line under the bubble that a tap opens (when it was sent).
+  final Widget? stamp;
 
   /// What the bubble shows: a generation request without its header.
   String get _shown => GenerateHeader.parse(text)?.description ?? text;
@@ -92,7 +100,11 @@ class UserBubble extends StatelessWidget {
       case MessageAction.quote:
         // The message's own words: an earlier quote it opened with stays out.
         onQuote?.call(splitQuote(_shown).body);
-      case MessageAction.share || MessageAction.readAloud || MessageAction.regenerate || MessageAction.branch:
+      case MessageAction.share ||
+          MessageAction.readAloud ||
+          MessageAction.secondLook ||
+          MessageAction.regenerate ||
+          MessageAction.branch:
         break;
     }
   }
@@ -106,6 +118,7 @@ class UserBubble extends StatelessWidget {
     final textColor = switch (bubbleVariant) {
       ThemeUserBubbleStyle.accent => scheme.onPrimaryContainer,
       ThemeUserBubbleStyle.minimal => scheme.onSurface,
+      ThemeUserBubbleStyle.gradient => scheme.onPrimary,
       _ => surfaces.onUserBubble,
     };
     final style = AppType.chatBody(context, color: textColor);
@@ -125,7 +138,10 @@ class UserBubble extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           // The quote is display too: credentials in it stay masked.
-          BubbleQuote(maskSecrets(quote, mark: '•')),
+          BubbleQuote(
+            maskSecrets(quote, mark: '•'),
+            color: bubbleVariant == ThemeUserBubbleStyle.gradient ? textColor : null,
+          ),
           if (body.isNotEmpty) ...[const SizedBox(height: 6), content],
         ],
       );
@@ -136,10 +152,7 @@ class UserBubble extends StatelessWidget {
     final Decoration bubbleDecoration = themeStyle.pack == null
         ? ShapeDecoration(color: surfaces.userBubble, shape: AppShape.bubble)
         : switch (bubbleVariant) {
-            ThemeUserBubbleStyle.soft => ShapeDecoration(
-              color: surfaces.userBubble,
-              shape: themeStyle.bubbleShape(),
-            ),
+            ThemeUserBubbleStyle.soft => ShapeDecoration(color: surfaces.userBubble, shape: themeStyle.bubbleShape()),
             ThemeUserBubbleStyle.outlined => ShapeDecoration(
               color: surfaces.userBubble.withValues(alpha: 0.72),
               shape: themeStyle.bubbleShape(
@@ -152,27 +165,44 @@ class UserBubble extends StatelessWidget {
               shape: themeStyle.bubbleShape(),
             ),
             ThemeUserBubbleStyle.minimal => BoxDecoration(
-              border: Border(
-                right: BorderSide(color: themeStyle.rule ?? scheme.primary, width: 2.5),
+              border: Border(right: BorderSide(color: themeStyle.rule ?? scheme.primary, width: 2.5)),
+            ),
+            ThemeUserBubbleStyle.gradient => ShapeDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [
+                  scheme.primary,
+                  Oklch.fromColor(scheme.primary).copyWith(h: (Oklch.fromColor(scheme.primary).h + 24) % 360).toColor(),
+                ],
               ),
+              shape: themeStyle.bubbleShape(),
             ),
           };
     final bubble = Semantics(
       container: true,
       header: true,
       onLongPress: () => _menu(context),
-      child: DecoratedBox(
-        decoration: bubbleDecoration,
-        child: Padding(
-          padding: themeStyle.pack == null
-              ? const EdgeInsets.symmetric(horizontal: 16, vertical: 8)
-              : EdgeInsets.symmetric(horizontal: themeStyle.shapes.bubblePadH, vertical: themeStyle.shapes.bubblePadV),
-          child: MessageSelection(
-            text: _shown,
-            onQuote: onQuote,
-            onEdit: onEdit,
-            onMore: () => _menu(context),
-            child: content,
+      // The padding's taps; the text's come through MessageSelection.
+      child: GestureDetector(
+        onTap: onTap,
+        child: DecoratedBox(
+          decoration: bubbleDecoration,
+          child: Padding(
+            padding: themeStyle.pack == null
+                ? const EdgeInsets.symmetric(horizontal: 16, vertical: 8)
+                : EdgeInsets.symmetric(
+                    horizontal: themeStyle.shapes.bubblePadH,
+                    vertical: themeStyle.shapes.bubblePadV,
+                  ),
+            child: MessageSelection(
+              text: _shown,
+              onQuote: onQuote,
+              onEdit: onEdit,
+              onMore: () => _menu(context),
+              onTap: onTap,
+              child: content,
+            ),
           ),
         ),
       ),
@@ -182,7 +212,7 @@ class UserBubble extends StatelessWidget {
 
     return LayoutBuilder(
       builder: (context, constraints) {
-        final maxWidth = constraints.maxWidth * 0.82;
+        final maxWidth = constraints.maxWidth * (themeStyle.pack == null ? 0.82 : themeStyle.shapes.bubbleMaxWidth);
         // Explicit nodes: the bubble's long-press node must not pull the
         // attachments' labels into one merged node.
         return Semantics(
@@ -217,6 +247,7 @@ class UserBubble extends StatelessWidget {
                     child: GenerateParamsLine(header: header),
                   ),
                 ),
+              ?stamp,
               _PendingSlot(label: pendingLabel, icon: pendingIcon, actions: pendingActions),
             ],
           ),

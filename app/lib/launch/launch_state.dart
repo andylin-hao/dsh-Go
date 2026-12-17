@@ -292,6 +292,8 @@ class LaunchController extends ChangeNotifier {
   /// screen this time (no native side, a warm start).
   static Future<LaunchController?> begin({LaunchChannel channel = const LaunchChannel(), Size? screen}) async {
     try {
+      final customFuture = CustomLaunch.load().catchError((Object _) => null);
+      unawaited(customFuture);
       final snapshot = await LaunchSnapshot.fromMap(await channel.begin());
       if (snapshot == null) return null;
       SharedPreferences? prefs;
@@ -300,7 +302,7 @@ class LaunchController extends ChangeNotifier {
       } catch (_) {
         prefs = null;
       }
-      final stored = await CustomLaunch.load(prefs);
+      final stored = await customFuture;
       final custom = stored != null && stored.on ? stored : null;
       final animate = await LaunchAnimationPref.load(prefs);
       if (_gaveUp) {

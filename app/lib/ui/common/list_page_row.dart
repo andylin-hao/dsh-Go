@@ -3,6 +3,7 @@
 
 import 'package:flutter/material.dart';
 
+import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../settings/index/spot_anchor.dart' show anchorSpot;
 import '../settings/index/spots.dart' show SettingSpot;
@@ -140,7 +141,8 @@ class ListPageRow extends StatelessWidget {
             style: resolvedTitleStyle,
           );
     Widget row(double maxValueWidth) => InkWell(
-      onTap: onTap,
+      onTap: feelTap(onTap),
+      splashFactory: rowSplash(context),
       child: ConstrainedBox(
         constraints: BoxConstraints(minHeight: two ? 64 : 52),
         child: Padding(
@@ -253,6 +255,11 @@ class ListPageCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final themeStyle = DshThemeStyle.of(context);
+    final radius = themeStyle.pack == null ? AppShape.radiusLg : themeStyle.scaledBorderRadius(AppShape.lg);
+    final shape = themeStyle.pack == null
+        ? const RoundedSuperellipseBorder(borderRadius: AppShape.radiusLg)
+        : themeStyle.shapeFor(radius);
     return Padding(
       padding: margin,
       child: Column(
@@ -267,11 +274,11 @@ class ListPageCard extends StatelessWidget {
             ),
           GlassSurface(
             tier: GlassTier.card,
-            borderRadius: AppShape.radiusLg,
+            borderRadius: radius,
             child: Material(
               type: MaterialType.transparency,
               clipBehavior: Clip.antiAlias,
-              shape: const RoundedSuperellipseBorder(borderRadius: AppShape.radiusLg),
+              shape: shape,
               child: Padding(
                 padding: const EdgeInsets.symmetric(vertical: 4),
                 child: anchorSpot(

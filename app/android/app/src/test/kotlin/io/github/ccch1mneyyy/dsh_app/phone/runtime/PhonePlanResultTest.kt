@@ -5,6 +5,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PhonePlanResultTest {
+    @Test fun finalSourceRefusalNeverChangesThePublicResultSchema() {
+        for (outcome in PlanOutcome.entries) {
+            val result = PhonePlanResult(outcome, stoppedAt = 1, screen = "屏幕 s4",
+                steps = listOf(PlanStepResult(1, "collect")), sourceReadDenied = true)
+            assertEquals(result.copy(sourceReadDenied = false).toJson(), result.toJson())
+            assertFalse(Json.write(result.toJson()).contains("sourceReadDenied"))
+            assertFalse(Json.write(result.toJson()).contains("source_read_denied"))
+        }
+    }
+
     @Test fun allEightOutcomesHaveStableWireValues() {
         val values = listOf("done", "expect_failed", "not_found", "ambiguous", "denied", "sensitive", "stopped", "timeout")
         assertEquals(values.size, PlanOutcome.entries.size)
@@ -86,21 +96,25 @@ class PhonePlanResultTest {
         for (completed in listOf(true, false)) {
             val step = PlanStepResult(1, "tap", completed = completed,
                 waitEventCount = 123, treeNodeVisits = 456, packageAfter = "internal.package",
-                satisfiedExpect = expected, targetSensitive = false, inputLabel = "internal input name")
+                satisfiedExpect = expected, targetSensitive = false, inputLabel = "internal input name", satisfiedUntil = expected,
+                expectMetAtDispatch = true)
             assertEquals(123L, step.waitEventCount)
             assertEquals(456L, step.treeNodeVisits)
             assertEquals("internal.package", step.packageAfter)
             assertEquals(expected, step.satisfiedExpect)
+            assertEquals(expected, step.satisfiedUntil)
+            assertEquals(true, step.expectMetAtDispatch)
             val publicOnly = step.copy(waitEventCount = null, treeNodeVisits = null,
-                packageAfter = null, satisfiedExpect = null, targetSensitive = null, inputLabel = null)
+                packageAfter = null, satisfiedExpect = null, targetSensitive = null, inputLabel = null, satisfiedUntil = null, expectMetAtDispatch = null)
             assertEquals(publicOnly.toJson(), step.toJson())
             val result = PhonePlanResult(PlanOutcome.DONE, steps = listOf(step)).toJson()
             val publicResult = PhonePlanResult(PlanOutcome.DONE, steps = listOf(publicOnly)).toJson()
             assertEquals(publicResult, result)
             val json = Json.write(result)
             for (field in listOf("waitEventCount", "wait_event_count", "treeNodeVisits", "tree_node_visits",
-                "packageAfter", "package_after", "satisfiedExpect", "satisfied_expect",
-                "targetSensitive", "target_sensitive", "inputLabel", "input_label")) {
+                "packageAfter", "package_after", "satisfiedExpect", "satisfied_expect", "satisfiedUntil", "satisfied_until",
+                "targetSensitive", "target_sensitive", "inputLabel", "input_label",
+                "expectMetAtDispatch", "expect_met_at_dispatch")) {
                 assertFalse(field, json.contains(field))
             }
             assertFalse(json.contains("internal.package"))

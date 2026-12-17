@@ -11,6 +11,25 @@ class PlanInvocationTest {
     private fun owner() = (PhoneTasks().begin() as PhoneTasks.Begin.Go).owner
     private fun plan() = PhonePlan(listOf(PlanStep(PlanAction.Read)))
 
+    @Test fun warningSnapshotsBelongOnlyToThePlanKnownBeforeCompletion() {
+        val prepared = PhonePlanParser.parse("""{"steps":[{"do":"read","extra":true}]}""")
+        for (lateBind in listOf(false, true)) {
+            val recorded = mutableListOf<PhonePlanResult>()
+            val completion = PlanCallCompletion { _, _, result, _, _ -> recorded += result }
+            if (!lateBind) completion.bind(owner(), prepared)
+            val expected = if (lateBind) emptyList() else prepared.warnings
+            assertEquals(expected, completion.warnings)
+            val terminal = PhonePlanResult(PlanOutcome.TIMEOUT, 1, warnings = completion.warnings)
+            assertSame(terminal, completion.closeOnce(terminal))
+            if (lateBind) completion.bind(owner(), prepared)
+            assertEquals(expected, completion.warnings)
+            assertSame(terminal, recorded.single())
+            assertSame(terminal, completion.closeOnce(PhonePlanResult(PlanOutcome.DONE)))
+            assertEquals(1, recorded.size)
+            assertFalse(completion.begin())
+        }
+    }
+
     @Test fun anInterruptedPreparationReturnsItsLateReadyExactlyOnce() {
         val invocation = PlanInvocation()
         val stopped = PhonePlanResult(PlanOutcome.STOPPED, 1)
@@ -42,6 +61,66 @@ class PlanInvocationTest {
         assertSame(original, recorded.single().first)
         assertSame(prepared, recorded.single().second)
         assertSame(timeout, recorded.single().third)
+    }
+
+    @Test fun refusalAfterTheCallerSnapshotReachesBothCompletionConsumers() {
+        for (lateBind in listOf(false, true)) {
+            val finished = mutableListOf<PhonePlanResult>()
+            val recorded = mutableListOf<PhonePlanResult>()
+            val invocation = PlanInvocation()
+            invocation.attach(finish = finished::add)
+            val prepared = plan().attachInvocation(invocation)
+            val completion = PlanCallCompletion { _, _, result, _, _ -> recorded += result }
+            if (!lateBind) completion.bind(owner(), prepared)
+            val snapshot = PhonePlanResult(PlanOutcome.TIMEOUT, 1)
+
+            completion.markSourceReadDenied()
+            completion.closeOnce(snapshot)
+            if (lateBind) completion.bind(owner(), prepared)
+
+            assertTrue(recorded.single().sourceReadDenied)
+            assertEquals(snapshot, recorded.single().copy(sourceReadDenied = false))
+            assertSame(recorded.single(), finished.single())
+            assertFalse(completion.begin())
+            completion.closeOnce(PhonePlanResult(PlanOutcome.DONE))
+            assertEquals(1, recorded.size)
+            assertEquals(1, finished.size)
+        }
+    }
+
+    @Test fun aRefusalAfterCloseCannotReviseTheTerminalOfALateReady() {
+        val finished = mutableListOf<PhonePlanResult>()
+        val recorded = mutableListOf<PhonePlanResult>()
+        val invocation = PlanInvocation()
+        invocation.attach(finish = finished::add)
+        val completion = PlanCallCompletion { _, _, result, _, _ -> recorded += result }
+        val snapshot = PhonePlanResult(PlanOutcome.TIMEOUT, 1)
+        completion.closeOnce(snapshot)
+        completion.markSourceReadDenied()
+        completion.bind(owner(), plan().attachInvocation(invocation))
+        completion.closeOnce(PhonePlanResult(PlanOutcome.DONE, sourceReadDenied = true))
+
+        assertSame(snapshot, recorded.single())
+        assertSame(snapshot, finished.single())
+        assertFalse(recorded.single().sourceReadDenied)
+        assertFalse(completion.begin())
+    }
+
+    @Test fun anUnchangedTerminalRetainsItsIdentityWithOrWithoutARefusal() {
+        for ((denied, marked) in listOf(false to false, true to false, true to true)) {
+            val finished = mutableListOf<PhonePlanResult>()
+            val recorded = mutableListOf<PhonePlanResult>()
+            val invocation = PlanInvocation()
+            invocation.attach(finish = finished::add)
+            val completion = PlanCallCompletion { _, _, result, _, _ -> recorded += result }
+            completion.bind(owner(), plan().attachInvocation(invocation))
+            val snapshot = PhonePlanResult(PlanOutcome.TIMEOUT, 1, sourceReadDenied = denied)
+            if (marked) completion.markSourceReadDenied()
+            completion.closeOnce(snapshot)
+
+            assertSame(snapshot, recorded.single())
+            assertSame(snapshot, finished.single())
+        }
     }
 
     @Test fun closeWhileTheOldBodyRunsCannotStartOrAccountAgain() {
