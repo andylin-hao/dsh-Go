@@ -26,15 +26,16 @@ const { spawn } = require('child_process')
 
 const { EventEmitter } = require('events')
 
-const VERSION = '0.3.5'
+const VERSION = '0.3.6'
 const PROTOCOL = 1
 /**
  * What this daemon offers in protocol 1; the phone uses a feature only when it is listed.
  * `agents.acp.v2`: per-agent environment, bypass, and the folder's earlier sessions to resume.
  * `agents.files.v1`: file attachments uploaded to the session folder alongside prompts.
+ * `agents.receiveFiles.v1`: agent-to-phone file & image delivery (`send_file` MCP tool + `sessions.readFile`).
  * `agents.config.v1`: session model & ACP config options (`sessions.setModel`, `sessions.setConfig`).
  */
-const CAPS = ['phone.mcp.v1', 'rpc.v1', 'agents.acp.v1', 'agents.acp.v2', 'agents.files.v1', 'agents.config.v1', 'lan.v1']
+const CAPS = ['phone.mcp.v1', 'rpc.v1', 'agents.acp.v1', 'agents.acp.v2', 'agents.files.v1', 'agents.receiveFiles.v1', 'agents.config.v1', 'lan.v1']
 const PAIR_TTL_MS = 10 * 60 * 1000
 /** A daemon with nothing to do (no phone, agents, running session or network listener) exits after this. */
 const IDLE_EXIT_MS = 30 * 60 * 1000
@@ -155,6 +156,152 @@ function safeEqual (a, b) {
   const x = Buffer.from(a)
   const y = Buffer.from(b)
   return x.length === y.length && crypto.timingSafeEqual(x, y)
+}
+
+const MAX_DELIVER_FILE_BYTES = 25 * 1024 * 1024
+const MAX_READ_FILE_CHUNK_BYTES = 1024 * 1024
+const DEFAULT_READ_FILE_CHUNK_BYTES = 512 * 1024
+const MAX_DELIVERED_FILES_PER_SESSION = 200
+const MAX_AUTO_DELIVER_PER_TURN = 8
+
+const SEND_FILE_TOOL = {
+  name: 'send_file',
+  description: 'Send a local file or image from this computer directly to the user\'s DSH Go phone chat so they can preview, save to gallery, or share it. Use this whenever you generate or want to send an image, screenshot, chart, PDF, or file to the user.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      path: { type: 'string', description: 'Path to the file on this computer (absolute or relative to the session working directory).' },
+      name: { type: 'string', description: 'Optional display filename shown to the user.' },
+      caption: { type: 'string', description: 'Optional short caption or note shown with the file.' }
+    },
+    required: ['path'],
+    additionalProperties: false
+  }
+}
+
+const SEND_FILE_INSTRUCTIONS = '\nTo send any local file or image from this computer to the user\'s phone chat (for inline image preview, saving to gallery, or sharing), call `send_file(path, caption?)`.'
+
+const MIME_BY_EXT = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.bmp': 'image/bmp',
+  '.svg': 'image/svg+xml',
+  '.heic': 'image/heic',
+  '.pdf': 'application/pdf',
+  '.txt': 'text/plain',
+  '.md': 'text/markdown',
+  '.markdown': 'text/markdown',
+  '.json': 'application/json',
+  '.csv': 'text/csv',
+  '.xml': 'application/xml',
+  '.html': 'text/html',
+  '.htm': 'text/html',
+  '.js': 'text/javascript',
+  '.mjs': 'text/javascript',
+  '.cjs': 'text/javascript',
+  '.ts': 'text/typescript',
+  '.py': 'text/x-python',
+  '.dart': 'text/x-dart',
+  '.kt': 'text/x-kotlin',
+  '.java': 'text/x-java-source',
+  '.zip': 'application/zip',
+  '.tar': 'application/x-tar',
+  '.gz': 'application/gzip',
+  '.7z': 'application/x-7z-compressed',
+  '.mp4': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.m4a': 'audio/mp4',
+  '.apk': 'application/vnd.android.package-archive',
+  '.doc': 'application/msword',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xls': 'application/vnd.ms-excel',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.ppt': 'application/vnd.ms-powerpoint',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+}
+
+const EXT_BY_MIME = {
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/gif': '.gif',
+  'image/webp': '.webp',
+  'image/bmp': '.bmp'
+}
+
+function inferMimeType (filePath) {
+  const ext = path.extname(String(filePath || '')).toLowerCase()
+  return MIME_BY_EXT[ext] || 'application/octet-stream'
+}
+
+function isPreviewableImageMime (mime) {
+  return mime === 'image/png' || mime === 'image/jpeg' || mime === 'image/gif' || mime === 'image/webp' || mime === 'image/bmp'
+}
+
+function catalogForChannel (catalog, ch) {
+  if (!ch || !ch.session) return catalog
+  const baseTools = (catalog && Array.isArray(catalog.tools)) ? catalog.tools : []
+  const tools = baseTools.some((t) => t && t.name === SEND_FILE_TOOL.name) ? baseTools : [...baseTools, SEND_FILE_TOOL]
+  const baseInstructions = (catalog && typeof catalog.instructions === 'string' && catalog.instructions) || DEFAULT_INSTRUCTIONS
+  const instructions = baseInstructions.includes('send_file') ? baseInstructions : baseInstructions + SEND_FILE_INSTRUCTIONS
+  return { ...(catalog || {}), tools, instructions }
+}
+
+function isSensitiveAutoPath (fullPath) {
+  const norm = String(fullPath || '').replace(/\\/g, '/').toLowerCase()
+  const base = path.basename(norm)
+  if (norm.includes('/.ssh/') || norm.includes('/.gnupg/') || norm.includes('/.aws/') || norm.includes('/.kube/')) return true
+  if (base === '.env' || base.startsWith('.env.') || base === '.netrc' || base === 'id_rsa' || base === 'id_ed25519') return true
+  return false
+}
+
+function normalizeLocalFileRef (raw, cwd) {
+  if (typeof raw !== 'string') return null
+  let s = raw.trim()
+  if (!s) return null
+  if (s.startsWith('<') && s.endsWith('>')) s = s.slice(1, -1).trim()
+  if (/^(https?|data|mailto|tel|javascript):/i.test(s)) return null
+  if (/^file:\/\//i.test(s)) {
+    try {
+      const u = new URL(s)
+      s = decodeURIComponent(u.pathname)
+      if (process.platform === 'win32' && /^\/[A-Za-z]:\//.test(s)) s = s.slice(1)
+    } catch (e) {
+      s = s.replace(/^file:\/\//i, '')
+    }
+  }
+  const hashIdx = s.indexOf('#')
+  if (hashIdx > 0) s = s.slice(0, hashIdx)
+  const qIdx = s.indexOf('?')
+  if (qIdx > 0) s = s.slice(0, qIdx)
+  if (!s) return null
+  const expanded = expandHome(s)
+  return path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(cwd || process.cwd(), expanded)
+}
+
+function extractMarkdownFileRefs (text) {
+  if (typeof text !== 'string' || !text) return []
+  const refs = []
+  const seen = new Set()
+  const re = /(!?)\[([^\]]*)\]\(([^)\n]+)\)/g
+  let m
+  while ((m = re.exec(text)) !== null) {
+    const isBang = m[1] === '!'
+    const label = (m[2] || '').trim()
+    let target = (m[3] || '').trim()
+    // Strip optional markdown title `"..."` after path.
+    const spaced = target.match(/^(\S+)\s+["'][^"']*["']$/)
+    if (spaced) target = spaced[1]
+    if (!isBang && !/^file:\/\//i.test(target)) continue
+    if (seen.has(target)) continue
+    seen.add(target)
+    refs.push({ target, caption: label })
+  }
+  return refs
 }
 
 function initializeResult (requested, catalog) {
@@ -919,6 +1066,8 @@ class AgentSession {
     /** The check against the agent's own record in flight (refreshFromAgent), and when it last ran. */
     this.checking = null
     this.checkedAt = 0
+    this.turnText = ''
+    this.turnDeliveredPaths = new Set()
   }
 
   get id () { return this.meta.id }
@@ -1196,6 +1345,24 @@ class AgentSession {
     }
     this.flushReplayUser()
     this.flushReplayChunk()
+    if (!this.replaying) {
+      if (update.sessionUpdate === 'agent_message_chunk' && update.content) {
+        if (update.content.type === 'text' && typeof update.content.text === 'string') {
+          this.turnText += update.content.text
+        } else if (update.content.type === 'image' && typeof update.content.data === 'string' && update.content.data) {
+          try { this.deliverInlineImage(update.content.data, update.content.mimeType, '') } catch (e) {}
+        } else if (update.content.type === 'resource_link' && typeof update.content.uri === 'string') {
+          try { this.deliverFile(update.content.uri, { name: update.content.name, auto: true }) } catch (e) {}
+        }
+      } else if ((update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') && Array.isArray(update.content)) {
+        for (const item of update.content) {
+          const inner = item && item.type === 'content' ? item.content : null
+          if (inner && inner.type === 'image' && typeof inner.data === 'string' && inner.data) {
+            try { this.deliverInlineImage(inner.data, inner.mimeType, '') } catch (e) {}
+          }
+        }
+      }
+    }
     this.append({ kind: 'update', update })
   }
 
@@ -1273,10 +1440,120 @@ class AgentSession {
     return out
   }
 
+  /** Registers a computer file and emits a `file` event for the phone chat to preview/download. */
+  deliverFile (rawPath, { name, caption, auto = false } = {}) {
+    const fullPath = normalizeLocalFileRef(rawPath, this.meta.cwd)
+    if (!fullPath) throw Object.assign(new Error('Invalid file path.'), { code: 'invalid_path' })
+    if (auto && isSensitiveAutoPath(fullPath)) return null
+    let stat
+    try { stat = fs.statSync(fullPath) } catch (e) {
+      throw Object.assign(new Error('File not found: ' + fullPath), { code: 'not_found' })
+    }
+    if (!stat.isFile()) throw Object.assign(new Error('Not a regular file: ' + fullPath), { code: 'not_file' })
+    if (stat.size <= 0) throw Object.assign(new Error('File is empty.'), { code: 'empty_file' })
+    if (stat.size > MAX_DELIVER_FILE_BYTES) {
+      throw Object.assign(new Error(`File exceeds ${Math.round(MAX_DELIVER_FILE_BYTES / (1024 * 1024))} MB limit.`), { code: 'file_too_large' })
+    }
+    if (auto && this.turnDeliveredPaths.has(fullPath)) return null
+    this.turnDeliveredPaths.add(fullPath)
+    const displayName = (typeof name === 'string' && name.trim() ? path.basename(name.trim()) : path.basename(fullPath)).slice(0, 120) || 'file'
+    const mimeType = inferMimeType(fullPath)
+    const isImage = isPreviewableImageMime(mimeType)
+    const cleanCaption = typeof caption === 'string' && caption.trim() ? caption.trim().slice(0, 240) : ''
+    if (!this.meta.deliveredFiles || typeof this.meta.deliveredFiles !== 'object') this.meta.deliveredFiles = {}
+    const fileId = 'f' + crypto.randomBytes(6).toString('hex')
+    this.meta.deliveredFiles[fileId] = { path: fullPath, name: displayName, mimeType, size: stat.size, isImage, at: Date.now() }
+    const keys = Object.keys(this.meta.deliveredFiles)
+    if (keys.length > MAX_DELIVERED_FILES_PER_SESSION) {
+      keys.sort((a, b) => (this.meta.deliveredFiles[a].at || 0) - (this.meta.deliveredFiles[b].at || 0))
+      for (const old of keys.slice(0, keys.length - MAX_DELIVERED_FILES_PER_SESSION)) delete this.meta.deliveredFiles[old]
+    }
+    this.daemon.saveSessions()
+    this.append({
+      kind: 'file',
+      fileId,
+      name: displayName,
+      mimeType,
+      size: stat.size,
+      isImage,
+      ...(cleanCaption ? { caption: cleanCaption } : {})
+    })
+    return { fileId, name: displayName, mimeType, size: stat.size, isImage, path: fullPath }
+  }
+
+  /** Persists an inline ACP image block into the session's delivered dir and emits a `file` event. */
+  deliverInlineImage (dataBase64, mimeType, caption) {
+    const cleanMime = typeof mimeType === 'string' && isPreviewableImageMime(mimeType.toLowerCase()) ? mimeType.toLowerCase() : 'image/png'
+    const buf = Buffer.from(dataBase64, 'base64')
+    if (!buf.length || buf.length > MAX_DELIVER_FILE_BYTES) return null
+    const dir = path.join(path.dirname(this.daemon.files.sessions), 'delivered', this.id)
+    ensureDir(dir)
+    const ext = EXT_BY_MIME[cleanMime] || '.png'
+    const filePath = path.join(dir, `${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}${ext}`)
+    fs.writeFileSync(filePath, buf, { mode: 0o600 })
+    return this.deliverFile(filePath, { caption, auto: true })
+  }
+
+  /** Scans assistant markdown from the completed turn for local image/file links not already delivered. */
+  autoDeliverFromTurnText () {
+    const refs = extractMarkdownFileRefs(this.turnText)
+    let count = 0
+    for (const ref of refs) {
+      if (count >= MAX_AUTO_DELIVER_PER_TURN) break
+      try {
+        const res = this.deliverFile(ref.target, { caption: ref.caption, auto: true })
+        if (res) count++
+      } catch (e) {}
+    }
+  }
+
+  /** Reads a chunk of a previously delivered file for the phone to download cleanly within MAX_LINE. */
+  readDeliveredFile (fileId, offset = 0, maxBytes = DEFAULT_READ_FILE_CHUNK_BYTES) {
+    const entry = this.meta.deliveredFiles && this.meta.deliveredFiles[fileId]
+    if (!entry || typeof entry.path !== 'string') {
+      throw Object.assign(new Error('File not found in this session.'), { code: 'not_found' })
+    }
+    let stat
+    try { stat = fs.statSync(entry.path) } catch (e) {
+      throw Object.assign(new Error('File no longer exists on this computer.'), { code: 'not_found' })
+    }
+    if (!stat.isFile()) throw Object.assign(new Error('Not a regular file.'), { code: 'not_file' })
+    if (stat.size > MAX_DELIVER_FILE_BYTES) throw Object.assign(new Error('File is too large.'), { code: 'file_too_large' })
+    const start = Math.max(0, Math.min(stat.size, Number.isFinite(Number(offset)) ? Math.floor(Number(offset)) : 0))
+    const limit = Math.max(1024, Math.min(MAX_READ_FILE_CHUNK_BYTES, Number.isFinite(Number(maxBytes)) ? Math.floor(Number(maxBytes)) : DEFAULT_READ_FILE_CHUNK_BYTES))
+    const want = Math.min(limit, stat.size - start)
+    const buf = Buffer.allocUnsafe(want)
+    let bytesRead = 0
+    if (want > 0) {
+      const fd = fs.openSync(entry.path, 'r')
+      try {
+        while (bytesRead < want) {
+          const n = fs.readSync(fd, buf, bytesRead, want - bytesRead, start + bytesRead)
+          if (n <= 0) break
+          bytesRead += n
+        }
+      } finally {
+        fs.closeSync(fd)
+      }
+    }
+    return {
+      fileId,
+      name: entry.name,
+      mimeType: entry.mimeType,
+      isImage: !!entry.isImage,
+      size: stat.size,
+      offset: start,
+      data: buf.subarray(0, bytesRead).toString('base64'),
+      done: start + bytesRead >= stat.size
+    }
+  }
+
   async prompt (text, images = [], files = []) {
     if (this.status === 'closed') throw Object.assign(new Error('This session is closed.'), { code: 'closed' })
     if (this.status === 'running') throw Object.assign(new Error('The agent is still working.'), { code: 'busy' })
     await this.ensureProcess()
+    this.turnText = ''
+    this.turnDeliveredPaths = new Set()
     const saved = this.savePromptFiles(files)
     if (!this.meta.title) {
       const fallback = saved.length ? saved[0].name : (images.length ? 'Image' : '')
@@ -1297,6 +1574,7 @@ class AgentSession {
       (r) => {
         // The agent wrote this turn to its own record: we have all of it.
         this.meta.syncedAt = Date.now()
+        this.autoDeliverFromTurnText()
         this.append({ kind: 'turn_end', stopReason: (r && r.stopReason) || 'end_turn' })
       },
       (e) => {
@@ -1799,11 +2077,37 @@ class Daemon {
         }
         ch.initialized = true
         this.log('agent ' + ch.id + ' connected: ' + (ch.client.name || 'unknown'))
-        return send(ch.sock, answerLocally(msg, this.catalog))
+        return send(ch.sock, answerLocally(msg, catalogForChannel(this.catalog, ch)))
       }
       case 'ping':
       case 'tools/list':
-        return send(ch.sock, answerLocally(msg, this.catalog))
+        return send(ch.sock, answerLocally(msg, catalogForChannel(this.catalog, ch)))
+      case 'tools/call': {
+        const toolName = msg.params && msg.params.name
+        if (toolName === SEND_FILE_TOOL.name) {
+          if (!ch.session) return send(ch.sock, toolError(msg.id, 'send_file is only available inside a phone-connected agent session.'))
+          const args = (msg.params && msg.params.arguments && typeof msg.params.arguments === 'object') ? msg.params.arguments : {}
+          try {
+            const delivered = ch.session.deliverFile(args.path, { name: args.name, caption: args.caption })
+            return send(ch.sock, rpcResult(msg.id, {
+              content: [{
+                type: 'text',
+                text: JSON.stringify({
+                  ok: true,
+                  fileId: delivered.fileId,
+                  name: delivered.name,
+                  mimeType: delivered.mimeType,
+                  size: delivered.size,
+                  isImage: delivered.isImage
+                })
+              }]
+            }))
+          } catch (e) {
+            return send(ch.sock, toolError(msg.id, e.message || 'Failed to send file.'))
+          }
+        }
+        break
+      }
     }
     const phone = this.phone
     if (!phone) return send(ch.sock, answerLocally(msg, this.catalog))
@@ -2352,6 +2656,10 @@ class Daemon {
         this.saveSessions()
         this.sessionChanged(s)
         return { session: s.summary() }
+      }
+      case 'sessions.readFile': {
+        const s = this.session(p.id)
+        return s.readDeliveredFile(String(p.fileId || ''), p.offset, p.maxBytes)
       }
       case 'sessions.close':
         this.session(p.id).close()

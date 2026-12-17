@@ -1,11 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:dsh_link/dsh_link.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:share_plus/share_plus.dart';
 
 import '../../l10n/l10n.dart';
 import '../../speech/call/agent_call.dart';
@@ -30,6 +32,7 @@ import '../chat/render/diff_view.dart';
 import '../chat/render/markdown_body.dart';
 import '../chat/voice/voice_controller.dart';
 import '../chat/widgets/attachments.dart';
+import '../chat/widgets/image_actions.dart';
 import '../chat/widgets/message_actions.dart';
 import '../chat/widgets/user_bubble.dart';
 import '../common/brief_notice.dart';
@@ -549,6 +552,7 @@ class _AgentChatPageState extends ConsumerState<AgentChatPage> {
                                   readKey: '$_readPrefix${item.key}',
                                   sentImages: item is AgentUserItem ? state.sentImages[item.seq] : null,
                                   onAnswer: _chat.answer,
+                                  onDownloadFile: _chat.downloadFile,
                                 ),
                               );
                             },
@@ -766,6 +770,7 @@ class _AgentItemView extends StatelessWidget {
     required this.readKey,
     this.sentImages,
     required this.onAnswer,
+    required this.onDownloadFile,
   });
 
   final AgentItem item;
@@ -773,6 +778,7 @@ class _AgentItemView extends StatelessWidget {
   final String readKey;
   final List<DraftAttachment>? sentImages;
   final Future<bool> Function(String requestId, String? optionId) onAnswer;
+  final Future<File?> Function(AgentFileItem item) onDownloadFile;
 
   @override
   Widget build(BuildContext context) {
@@ -883,7 +889,250 @@ class _AgentItemView extends StatelessWidget {
           _ => l10n.agentsErrOther(message.isEmpty ? code : message),
         },
       ),
+      AgentFileItem() => _AgentFileView(item: item as AgentFileItem, onDownload: onDownloadFile),
     };
+  }
+}
+
+class _AgentFileView extends StatefulWidget {
+  const _AgentFileView({required this.item, required this.onDownload});
+
+  final AgentFileItem item;
+  final Future<File?> Function(AgentFileItem item) onDownload;
+
+  @override
+  State<_AgentFileView> createState() => _AgentFileViewState();
+}
+
+class _AgentFileViewState extends State<_AgentFileView> {
+  static const _autoImageBytes = 8 * 1024 * 1024;
+
+  File? _file;
+  bool _loading = false;
+  bool _failed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.item.isImage && widget.item.size <= _autoImageBytes) {
+      unawaited(_ensureDownloaded());
+    }
+  }
+
+  Future<File?> _ensureDownloaded() async {
+    if (_file != null && await _file!.exists()) return _file;
+    if (_loading) return null;
+    setState(() {
+      _loading = true;
+      _failed = false;
+    });
+    final file = await widget.onDownload(widget.item);
+    if (!mounted) return file;
+    setState(() {
+      _file = file;
+      _loading = false;
+      _failed = file == null;
+    });
+    return file;
+  }
+
+  Future<void> _shareFile() async {
+    final file = await _ensureDownloaded();
+    if (!mounted) return;
+    if (file == null) {
+      showBriefNotice(context, context.l10n.agentsFileLoadFailed);
+      return;
+    }
+    await SharePlus.instance.share(
+      ShareParams(files: [XFile(file.path, mimeType: widget.item.mimeType, name: widget.item.name)]),
+    );
+  }
+
+  static String _formatBytes(int bytes) {
+    if (bytes <= 0) return '';
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = context.l10n;
+    final theme = Theme.of(context);
+    final colors = DshColors.of(context);
+    final item = widget.item;
+
+    if (item.isImage) {
+      final file = _file;
+      final heroTag = 'agent-file-${item.fileId}';
+      return Align(
+        alignment: Alignment.centerLeft,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (file != null)
+              GestureDetector(
+                onTap: () => unawaited(
+                  openImageViewer(context, FileImage(file), heroTag: heroTag, name: item.name),
+                ),
+                onLongPress: () => unawaited(
+                  showImageActions(
+                    context,
+                    image: FileImage(file),
+                    name: item.name,
+                    load: () => file.readAsBytes(),
+                  ),
+                ),
+                child: Hero(
+                  tag: heroTag,
+                  child: ClipRRect(
+                    borderRadius: AppShape.radiusMd,
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 260, maxHeight: 320),
+                      child: Image.file(
+                        file,
+                        fit: BoxFit.cover,
+                        errorBuilder: (_, _, _) => _buildFileTile(context, theme, colors),
+                      ),
+                    ),
+                  ),
+                ),
+              )
+            else
+              InkWell(
+                onTap: _loading ? null : () => unawaited(_ensureDownloaded()),
+                borderRadius: AppShape.radiusMd,
+                child: Container(
+                  width: 220,
+                  height: 120,
+                  decoration: ShapeDecoration(
+                    color: colors.codeWellBg,
+                    shape: RoundedSuperellipseBorder(
+                      borderRadius: AppShape.radiusMd,
+                      side: BorderSide(color: colors.codeWellBorder),
+                    ),
+                  ),
+                  alignment: Alignment.center,
+                  padding: const EdgeInsets.all(12),
+                  child: _loading
+                      ? Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2)),
+                            const SizedBox(height: 8),
+                            Text(l10n.agentsFileLoading, style: theme.textTheme.labelSmall),
+                          ],
+                        )
+                      : Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(AppIcons.gallery, size: 24, color: colors.textTertiary),
+                            const SizedBox(height: 6),
+                            Text(
+                              _failed ? l10n.agentsFileLoadFailed : '${item.name} (${_formatBytes(item.size)})',
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              textAlign: TextAlign.center,
+                              style: theme.textTheme.labelSmall,
+                            ),
+                            if (!_failed) ...[
+                              const SizedBox(height: 2),
+                              Text(
+                                l10n.agentsFileTapToLoad,
+                                style: theme.textTheme.labelSmall?.copyWith(color: theme.colorScheme.primary),
+                              ),
+                            ],
+                          ],
+                        ),
+                ),
+              ),
+            if (item.caption.isNotEmpty) ...[
+              const SizedBox(height: 6),
+              Text(item.caption, style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
+            ],
+          ],
+        ),
+      );
+    }
+
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: _buildFileTile(context, theme, colors),
+    );
+  }
+
+  Widget _buildFileTile(BuildContext context, ThemeData theme, DshColors colors) {
+    final l10n = context.l10n;
+    final item = widget.item;
+    final sizeText = _formatBytes(item.size);
+    final subtitleParts = [
+      if (sizeText.isNotEmpty) sizeText,
+      if (_loading)
+        l10n.agentsFileLoading
+      else if (_failed)
+        l10n.agentsFileLoadFailed
+      else
+        l10n.agentsFileShare,
+    ];
+    return InkWell(
+      onTap: _loading ? null : () => unawaited(_shareFile()),
+      borderRadius: AppShape.radiusMd,
+      child: Container(
+        constraints: const BoxConstraints(maxWidth: 320),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: ShapeDecoration(
+          color: colors.codeWellBg,
+          shape: RoundedSuperellipseBorder(
+            borderRadius: AppShape.radiusMd,
+            side: BorderSide(color: colors.codeWellBorder),
+          ),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(item.isImage ? AppIcons.gallery : AppIcons.file, size: 22, color: theme.colorScheme.primary),
+                const SizedBox(width: 10),
+                Flexible(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        item.name,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w500),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        subtitleParts.join(' · '),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.labelSmall?.copyWith(color: colors.textTertiary),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                if (_loading)
+                  const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                else
+                  Icon(AppIcons.share, size: 18, color: colors.textTertiary),
+              ],
+            ),
+            if (item.caption.isNotEmpty) ...[
+              const SizedBox(height: 6),
+              Text(item.caption, style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
+            ],
+          ],
+        ),
+      ),
+    );
   }
 }
 

@@ -100,6 +100,26 @@ class DshService : Service() {
                     control.reopen(control.taskSession(taskId), null)
                 }
             }
+            ACTION_EXIT_APP -> {
+                // Stop active phone tasks, local engine, all background foreground services, notifications, and exit cleanly.
+                // l10n:keep agent stop reason
+                runCatching { PhoneControl.peek()?.onStopAllRequested("用户在通知栏退出应用", io.github.ccch1mneyyy.dsh_app.phone.PhoneTasks.StopSource.USER) }
+                runCatching { controller.stopProcess(null, null) }
+                protection.detach(this)
+                running = false
+                stopForegroundCompat()
+                PhoneLinkService.ensure(this, false)
+                io.github.ccch1mneyyy.dsh_app.remote.RemoteBackgroundService.setRemoteActive(this, false)
+                runCatching { stopService(Intent(this, io.github.ccch1mneyyy.dsh_app.pet.PetOverlayService::class.java)) }
+                runCatching { stopService(Intent(this, io.github.ccch1mneyyy.dsh_app.companion.CompanionAlwaysOnService::class.java)) }
+                runCatching { (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancelAll() }
+                runCatching { MainActivity.current?.get()?.finishAndRemoveTask() }
+                stopSelf(startId)
+                notificationMain.postDelayed({
+                    android.os.Process.killProcess(android.os.Process.myPid())
+                }, 250L)
+                return START_NOT_STICKY
+            }
             ACTION_STOP -> {
                 if (controller.phase != RuntimeController.Phase.INSTALLING) {
                     val expected = if (intent.hasExtra(EXTRA_STOP_GENERATION))
@@ -221,6 +241,7 @@ class DshService : Service() {
         const val ACTION_INSTALL_DONE = "io.github.ccch1mneyyy.dsh_app.INSTALL_DONE"
         const val ACTION_START = "io.github.ccch1mneyyy.dsh_app.START"
         const val ACTION_STOP = "io.github.ccch1mneyyy.dsh_app.STOP"
+        const val ACTION_EXIT_APP = "io.github.ccch1mneyyy.dsh_app.EXIT_APP"
         const val ACTION_PHONE_STOP = "io.github.ccch1mneyyy.dsh_app.PHONE_STOP"
         const val ACTION_PHONE_PAUSE = "io.github.ccch1mneyyy.dsh_app.PHONE_PAUSE"
         const val ACTION_PHONE_BACK = "io.github.ccch1mneyyy.dsh_app.PHONE_BACK"
@@ -228,6 +249,12 @@ class DshService : Service() {
         private const val EXTRA_PAUSE = "pause"
         private const val EXTRA_STOP_GENERATION = "stopGeneration"
         private const val EXTRA_STOP_OWNER = "stopOwner"
+
+        /** Stops all background services and exits the app from any persistent notification. */
+        fun exitAppPendingIntent(context: Context, requestCode: Int = 3): PendingIntent = PendingIntent.getService(
+            context, requestCode, Intent(context, DshService::class.java).setAction(ACTION_EXIT_APP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
 
         /** 停止操作 for exactly [taskId]. The id is the intent's data, so every task gets its own
          * PendingIntent: a newer task's button never rewrites the one still on screen. */
@@ -403,6 +430,7 @@ class DshService : Service() {
                 .setOngoing(true)
                 .setContentIntent(open)
                 .addAction(Notification.Action.Builder(null, AppStrings.get(context, R.string.service_stop), stop).build())
+                .addAction(Notification.Action.Builder(null, AppStrings.get(context, R.string.service_exit_app), exitAppPendingIntent(context, 3)).build())
                 .build()
         }
     }

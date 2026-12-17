@@ -420,6 +420,7 @@ class AgentChatController extends Notifier<AgentChatState> {
   final _transcript = AgentTranscript();
   final _sentImages = <int, List<DraftAttachment>>{};
   List<DraftAttachment>? _pendingImages;
+  final _fileDownloads = <String, Future<File?>>{};
   LinkSession? _session;
   StreamSubscription<LinkNotice>? _notices;
   StreamSubscription<LinkSession?>? _sessions;
@@ -690,6 +691,64 @@ class AgentChatController extends Notifier<AgentChatState> {
   }
 
   Future<bool> rename(String title) => _call('sessions.rename', {'title': title});
+
+  /// Downloads a file sent by the remote agent in 512 KB chunks into a local cache file.
+  Future<File?> downloadFile(AgentFileItem item) async {
+    final existing = _fileDownloads[item.fileId];
+    if (existing != null) return existing;
+    final future = _downloadFileImpl(item).whenComplete(() => _fileDownloads.remove(item.fileId));
+    _fileDownloads[item.fileId] = future;
+    return future;
+  }
+
+  Future<File?> _downloadFileImpl(AgentFileItem item) async {
+    final safeName = item.name.replaceAll(RegExp(r'[^A-Za-z0-9._\-\u4e00-\u9fff]+'), '_');
+    final cleanName = safeName.isEmpty ? 'file' : safeName;
+    final root = await getTemporaryDirectory();
+    final dir = Directory('${root.path}/agent_received_files/${_safePart(key.computer)}_${_safePart(key.session)}');
+    final target = File('${dir.path}/${_safePart(item.fileId)}_$cleanName');
+    if (await target.exists()) {
+      final len = await target.length();
+      if (len > 0 && (item.size <= 0 || len == item.size)) return target;
+    }
+    final s = _session;
+    if (s == null || s.isClosed) return null;
+    await dir.create(recursive: true);
+    final tmp = File('${target.path}.part');
+    final sink = tmp.openWrite();
+    var offset = 0;
+    try {
+      while (true) {
+        final r = await s.call('sessions.readFile', {
+          'id': key.session,
+          'fileId': item.fileId,
+          'offset': offset,
+          'maxBytes': 512 * 1024,
+        });
+        if (r is! Map) throw StateError('Invalid file chunk');
+        final b64 = r['data'] is String ? r['data'] as String : '';
+        final bytes = b64.isEmpty ? const <int>[] : base64Decode(b64);
+        if (bytes.isNotEmpty) {
+          sink.add(bytes);
+          offset += bytes.length;
+        }
+        final done = r['done'] == true || bytes.isEmpty;
+        if (done) break;
+      }
+      await sink.flush();
+      await sink.close();
+      if (await target.exists()) await target.delete();
+      return await tmp.rename(target.path);
+    } catch (_) {
+      try {
+        await sink.close();
+      } catch (_) {}
+      try {
+        if (await tmp.exists()) await tmp.delete();
+      } catch (_) {}
+      return null;
+    }
+  }
 
   /// Bypass on or off (`agents.acp.v2`): at once for an agent with a bypass mode; one that needs
   /// arguments stops between turns and starts with or without them on the next message.

@@ -16,6 +16,7 @@ import io.github.ccch1mneyyy.dsh_app.MainActivity
 import io.github.ccch1mneyyy.dsh_app.R
 import io.github.ccch1mneyyy.dsh_app.i18n.AppStrings
 import io.github.ccch1mneyyy.dsh_app.runtime.ApproximateBackgroundLocation
+import io.github.ccch1mneyyy.dsh_app.runtime.DshService
 import io.github.ccch1mneyyy.dsh_app.runtime.SilentBackgroundAudio
 
 /** Keeps the existing remote transport active in the background, independently of the local engine. */
@@ -152,6 +153,7 @@ internal class RemoteBackgroundService : Service() {
             .setContentText(AppStrings.get(this, R.string.remote_background_notification))
             .setContentIntent(open)
             .setOngoing(true)
+            .addAction(Notification.Action.Builder(null, AppStrings.get(this, R.string.service_exit_app), DshService.exitAppPendingIntent(this, NOTIFICATION_ID + 100)).build())
             .build()
     }
 

@@ -20484,6 +20484,18 @@ class L10nEn extends L10n {
   String get agentsToolPermissionStrictDesc => 'Always ask before any non-read operation';
 
   @override
+  String get agentsFileTapToLoad => 'Tap to download';
+
+  @override
+  String get agentsFileLoadFailed => 'Download failed, tap to retry';
+
+  @override
+  String get agentsFileShare => 'Share or save';
+
+  @override
+  String get agentsFileLoading => 'Downloading…';
+
+  @override
   String get remotePairEntry => 'Pair a computer by scanning';
 
   @override

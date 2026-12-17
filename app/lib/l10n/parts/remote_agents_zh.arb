@@ -251,5 +251,9 @@
   "agentsToolPermissionAlwaysProceed": "总是允许",
   "agentsToolPermissionAlwaysProceedDesc": "自动放行工具请求（拒绝规则仍生效）",
   "agentsToolPermissionStrict": "严格模式",
-  "agentsToolPermissionStrictDesc": "所有非只读操作一律先询问"
+  "agentsToolPermissionStrictDesc": "所有非只读操作一律先询问",
+  "agentsFileTapToLoad": "点按下载查看",
+  "agentsFileLoadFailed": "文件加载失败，点按重试",
+  "agentsFileShare": "分享或保存",
+  "agentsFileLoading": "正在下载…"
 }

@@ -117,6 +117,7 @@ class PhoneLinkService : Service() {
                 .setContentText(AppStrings.get(context, R.string.phone_link_running))
                 .setOngoing(true)
                 .setContentIntent(open)
+                .addAction(Notification.Action.Builder(null, AppStrings.get(context, R.string.service_exit_app), DshService.exitAppPendingIntent(context, NOTIFICATION_ID + 100)).build())
                 .build()
         }
     }

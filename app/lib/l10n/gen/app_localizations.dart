@@ -35622,6 +35622,30 @@ abstract class L10n {
   /// **'所有非只读操作一律先询问'**
   String get agentsToolPermissionStrictDesc;
 
+  /// No description provided for @agentsFileTapToLoad.
+  ///
+  /// In zh, this message translates to:
+  /// **'点按下载查看'**
+  String get agentsFileTapToLoad;
+
+  /// No description provided for @agentsFileLoadFailed.
+  ///
+  /// In zh, this message translates to:
+  /// **'文件加载失败，点按重试'**
+  String get agentsFileLoadFailed;
+
+  /// No description provided for @agentsFileShare.
+  ///
+  /// In zh, this message translates to:
+  /// **'分享或保存'**
+  String get agentsFileShare;
+
+  /// No description provided for @agentsFileLoading.
+  ///
+  /// In zh, this message translates to:
+  /// **'正在下载…'**
+  String get agentsFileLoading;
+
   /// No description provided for @remotePairEntry.
   ///
   /// In zh, this message translates to:

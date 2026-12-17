@@ -521,3 +521,64 @@ test('antigravity exposes and updates toolPermission in settings.json without cl
 
   await assert.rejects(() => phone.call('sessions.setConfig', { id: session.id, configId: 'tool_permission', value: 'bogus' }), { code: 'bad_config' })
 })
+
+test('agent delivers files and images via send_file, markdown auto-detect, and chunked sessions.readFile', async (t) => {
+  const { d, phone, dir } = await setup(t)
+  const imgPath = path.join(dir, 'chart.png')
+  const imgPayload = Buffer.alloc(6000, 0x42)
+  fs.writeFileSync(imgPath, imgPayload)
+  const docPath = path.join(dir, 'report.txt')
+  fs.writeFileSync(docPath, 'hello from remote computer')
+
+  const { session } = await phone.call('sessions.new', { agent: 'fake', cwd: dir })
+  await waitFor(() => [...d.channels.values()].some((c) => c.session && c.session.id === session.id && c.initialized))
+  const ch = [...d.channels.values()].find((c) => c.session && c.session.id === session.id)
+
+  // Bound MCP channel exposes `send_file` in tools/list and handles it host-side.
+  const sentLines = []
+  const origWrite = ch.sock.write.bind(ch.sock)
+  ch.sock.write = (chunk, ...rest) => {
+    sentLines.push(String(chunk))
+    return origWrite(chunk, ...rest)
+  }
+  d.fromAgent(ch, JSON.stringify({ jsonrpc: '2.0', id: 901, method: 'tools/list', params: {} }))
+  const toolsReply = JSON.parse(sentLines.pop().trim())
+  assert.ok(toolsReply.result.tools.some((tool) => tool.name === 'send_file'))
+
+  d.fromAgent(ch, JSON.stringify({
+    jsonrpc: '2.0',
+    id: 902,
+    method: 'tools/call',
+    params: { name: 'send_file', arguments: { path: 'chart.png', caption: 'Latest chart' } }
+  }))
+  const callReply = JSON.parse(sentLines.pop().trim())
+  assert.equal(callReply.result.isError, undefined)
+  const meta = JSON.parse(callReply.result.content[0].text)
+  assert.equal(meta.ok, true)
+  assert.equal(meta.name, 'chart.png')
+  assert.equal(meta.mimeType, 'image/png')
+  assert.equal(meta.isImage, true)
+
+  const fileEv = await phone.sessionEvent(session.id, (e) => e.kind === 'file' && e.fileId === meta.fileId)
+  assert.equal(fileEv.caption, 'Latest chart')
+
+  // Chunked readFile reconstructs exact bytes.
+  const chunks = []
+  let offset = 0
+  while (true) {
+    const r = await phone.call('sessions.readFile', { id: session.id, fileId: meta.fileId, offset, maxBytes: 2048 })
+    const buf = Buffer.from(r.data, 'base64')
+    chunks.push(buf)
+    offset += buf.length
+    if (r.done) break
+  }
+  assert.deepEqual(Buffer.concat(chunks), imgPayload)
+
+  // Markdown file link in assistant answer is auto-delivered on turn end.
+  await phone.call('sessions.prompt', { id: session.id, text: `See [report](file://${docPath})` })
+  const autoEv = await phone.sessionEvent(session.id, (e) => e.kind === 'file' && e.name === 'report.txt')
+  assert.equal(autoEv.isImage, false)
+  const docChunk = await phone.call('sessions.readFile', { id: session.id, fileId: autoEv.fileId })
+  assert.equal(Buffer.from(docChunk.data, 'base64').toString('utf8'), 'hello from remote computer')
+  assert.equal(docChunk.done, true)
+})

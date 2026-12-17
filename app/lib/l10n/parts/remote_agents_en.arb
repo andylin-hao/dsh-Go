@@ -87,5 +87,9 @@
   "agentsToolPermissionAlwaysProceed": "Always proceed",
   "agentsToolPermissionAlwaysProceedDesc": "Auto-approve tool requests (deny rules still apply)",
   "agentsToolPermissionStrict": "Strict",
-  "agentsToolPermissionStrictDesc": "Always ask before any non-read operation"
+  "agentsToolPermissionStrictDesc": "Always ask before any non-read operation",
+  "agentsFileTapToLoad": "Tap to download",
+  "agentsFileLoadFailed": "Download failed, tap to retry",
+  "agentsFileShare": "Share or save",
+  "agentsFileLoading": "Downloading…"
 }

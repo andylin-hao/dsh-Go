@@ -544,15 +544,17 @@ class PhoneDevice {
 }
 
 class A11yKeeperStatus {
-  const A11yKeeperStatus({this.granted = false, this.path = 'setup', this.command = ''});
+  const A11yKeeperStatus({this.granted = false, this.enabled = true, this.path = 'setup', this.command = ''});
 
   factory A11yKeeperStatus.fromMap(Map<Object?, Object?> m) => A11yKeeperStatus(
     granted: _flag(m['granted']),
+    enabled: _maybeFlag(m['enabled']) ?? true,
     path: _text(m['path']) ?? 'setup',
     command: _text(m['command']) ?? '',
   );
 
   final bool granted;
+  final bool enabled;
   final String path;
   final String command;
 }
@@ -1517,6 +1519,8 @@ class PhoneChannel {
   Future<bool> openAccessibilitySettings() => _bool('openAccessibilitySettings');
 
   Future<PhoneResult> grantSecureSettings() => _result('grantSecureSettings');
+
+  Future<bool> setA11yKeeperEnabled(bool enabled) => _bool('setA11yKeeperEnabled', {'enabled': enabled});
 
   /// This app's system "App info" page (restricted settings, notifications).
   Future<bool> openAppDetails() => _bool('openAppDetails');

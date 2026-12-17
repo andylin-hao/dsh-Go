@@ -19436,6 +19436,18 @@ class L10nZh extends L10n {
   String get agentsToolPermissionStrictDesc => '所有非只读操作一律先询问';
 
   @override
+  String get agentsFileTapToLoad => '点按下载查看';
+
+  @override
+  String get agentsFileLoadFailed => '文件加载失败，点按重试';
+
+  @override
+  String get agentsFileShare => '分享或保存';
+
+  @override
+  String get agentsFileLoading => '正在下载…';
+
+  @override
   String get remotePairEntry => '扫码配对电脑';
 
   @override

@@ -564,6 +564,30 @@ final class AgentNoticeItem extends AgentItem {
   String get key => 'n$seq';
 }
 
+/// A file or image sent by the agent from the computer (`send_file` MCP tool or auto-detected link).
+final class AgentFileItem extends AgentItem {
+  const AgentFileItem({
+    required this.seq,
+    required this.fileId,
+    required this.name,
+    required this.mimeType,
+    required this.size,
+    this.isImage = false,
+    this.caption = '',
+  });
+
+  final int seq;
+  final String fileId;
+  final String name;
+  final String mimeType;
+  final int size;
+  final bool isImage;
+  final String caption;
+
+  @override
+  String get key => 'f$seq';
+}
+
 const _maxToolTextChars = 16000;
 const _maxToolDiffChars = 32000;
 
@@ -748,6 +772,21 @@ class AgentTranscript {
         _add(AgentNoticeItem(seq, 'error', _s(event['code']) ?? 'error', '${event['message'] ?? ''}'));
       case 'notice':
         _add(AgentNoticeItem(seq, 'notice', _s(event['code']) ?? 'notice'));
+      case 'file':
+        final fileId = _s(event['fileId']);
+        if (fileId != null) {
+          _add(
+            AgentFileItem(
+              seq: seq,
+              fileId: fileId,
+              name: _s(event['name']) ?? 'file',
+              mimeType: _s(event['mimeType']) ?? 'application/octet-stream',
+              size: _i(event['size']),
+              isImage: event['isImage'] == true,
+              caption: _s(event['caption']) ?? '',
+            ),
+          );
+        }
     }
   }
 

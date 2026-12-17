@@ -338,11 +338,14 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                 async(result) {
                     when {
                         !live() -> cancelledSelection()
-                        control.background.rootGrantSelected() -> control.background.grantRootSecureSettings()
+                        control.background.rootGrantSelected() -> control.background.grantRootSecureSettings().also {
+                            if (it["ok"] == true) control.setA11yKeeperEnabled(true)
+                        }
                         else -> control.grantSecureSettings(live)
                     }
                 }
             }
+            "setA11yKeeperEnabled" -> result.success(control.setA11yKeeperEnabled(call.argument<Boolean>("enabled") == true))
             "setEnabled" -> {
                 val enabled = call.argument<Boolean>("enabled") == true
                 if (!enabled) {

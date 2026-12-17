@@ -41,7 +41,7 @@ object A11yKeeper {
     fun check(context: Context): Boolean {
         val app = context.applicationContext
         val plan = plan ?: KeeperPlan(app.packageName, PhoneA11yService::class.java.name).also { plan = it }
-        val on = PhoneControl.switchedOn(app)
+        val on = PhoneControl.switchedOn(app) && PhoneControl.a11yKeeperEnabled(app)
         val connected = PhoneA11yService.isConnected()
         val granted = on && !connected && granted(app)
         val list = if (granted) read(app) else null
@@ -71,7 +71,7 @@ object A11yKeeper {
      */
     private fun writeIfAllowed(app: Context, plan: KeeperPlan, enable: Boolean): Boolean =
         synchronized(PhoneControl.keeperSwitchLock) {
-            if (!PhoneControl.switchedOn(app) || !granted(app)) return@synchronized false
+            if (!PhoneControl.switchedOn(app) || !PhoneControl.a11yKeeperEnabled(app) || !granted(app)) return@synchronized false
             val current = read(app)
             write(app, if (enable) plan.withMe(current) else plan.withoutMe(current), enable)
             true

@@ -541,7 +541,18 @@ class _PhoneControlScreenState extends ConsumerState<PhoneControlScreen> {
                       key: const Key('phone-a11y-restore'),
                       icon: AppIcons.keepAlive,
                       spot: Spots.phoneA11yRestore,
-                      subtitle: status.a11yKeeper.granted ? l10n.phoneEnabled : l10n.a11yRestoreNeedsGrant,
+                      subtitle: !status.a11yKeeper.granted
+                          ? l10n.a11yRestoreNeedsGrant
+                          : status.a11yKeeper.enabled
+                          ? l10n.phoneEnabled
+                          : l10n.phoneDisabled,
+                      trailing: status.a11yKeeper.granted
+                          ? Switch(
+                              key: const Key('phone-a11y-restore-switch'),
+                              value: status.a11yKeeper.enabled,
+                              onChanged: (on) => unawaited(ref.read(phoneProvider.notifier).setA11yKeeperEnabled(on)),
+                            )
+                          : null,
                       onTap: () => showA11yRestoreSheet(context),
                     ),
                     ListPageRow(

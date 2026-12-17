@@ -1172,14 +1172,25 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         linkedMapOf("mode" to "off", "ready" to false, "reason" to (e.message ?: AppStrings.get(app, R.string.phone_background_error)), "androidOk" to (Build.VERSION.SDK_INT >= 34), "preview" to mapOf("v" to 1, "enabled" to preview.enabled))
     }
 
-    /** 自动恢复无障碍: whether it may work (the permission), the one-tap way to it, the command for the other. */
+    /** 自动恢复无障碍: whether it may work (the permission), whether the user kept it on, the one-tap way to it, the command for the other. */
     private fun keeperStatus(): Map<String, Any?> {
         val granted = A11yKeeper.granted(app)
         return linkedMapOf(
             "granted" to granted,
+            "enabled" to a11yKeeperEnabled(app),
             "path" to runCatching { background.grantPath(granted) }.getOrDefault(SecureSettingsGrant.SETUP),
             "command" to SecureSettingsGrant.command(app.packageName),
         )
+    }
+
+    /** Turns 自动恢复无障碍 on or off without needing to revoke WRITE_SECURE_SETTINGS. */
+    fun setA11yKeeperEnabled(enabled: Boolean): Boolean {
+        synchronized(keeperSwitchLock) {
+            prefs.edit().putBoolean(K_A11Y_KEEPER_ENABLED, enabled).commit()
+        }
+        ticker.execute(::keep)
+        emitStatus()
+        return true
     }
 
     /**
@@ -1195,7 +1206,12 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
             SecureSettingsGrant.SHIZUKU, SecureSettingsGrant.ADB -> {
                 val attempt = background.grantSecureSettings(path, mayStart)
                 val ok = A11yKeeper.granted(app)
-                if (ok) ticker.execute(::keep)
+                if (ok) {
+                    synchronized(keeperSwitchLock) {
+                        prefs.edit().putBoolean(K_A11Y_KEEPER_ENABLED, true).apply()
+                    }
+                    ticker.execute(::keep)
+                }
                 emitStatus()
                 val failed = SecureSettingsGrant.failureReason(ok, attempt)
                 mapOf("ok" to ok, "reason" to failed?.let { AppStrings.get(app, it) })
@@ -1369,6 +1385,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         const val SERVER_VERSION = "1"
         private const val PREFS = "dsh_phone"
         private const val K_ENABLED = "enabled"
+        private const val K_A11Y_KEEPER_ENABLED = "a11yKeeperEnabled"
         private const val K_LEARN_SKILLS = "learnPhoneSkills"
         private const val K_SKILL_PROMPT = "skillSavePrompt"
 
@@ -1403,6 +1420,10 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         /** The master switch 「手机操控」, without creating the controller. */
         fun switchedOn(context: Context): Boolean =
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(K_ENABLED, false)
+
+        /** Whether 自动恢复无障碍 is enabled (default true so existing granted users keep working until turned off). */
+        fun a11yKeeperEnabled(context: Context): Boolean =
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(K_A11Y_KEEPER_ENABLED, true)
     }
 }
 

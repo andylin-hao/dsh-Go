@@ -333,4 +333,33 @@ void main() {
     expect(stoppedLegacy.effectiveModes.map((m) => m.value), ['default', 'plan']);
     expect(stoppedLegacy.currentModeId, 'default');
   });
+
+  test('file events become AgentFileItem entries in transcript order', () {
+    final t = AgentTranscript()
+      ..apply({
+        'seq': 1,
+        'kind': 'file',
+        'fileId': 'f01',
+        'name': 'chart.png',
+        'mimeType': 'image/png',
+        'size': 4096,
+        'isImage': true,
+        'caption': 'Sales chart',
+      })
+      ..apply({
+        'seq': 2,
+        'kind': 'file',
+        'fileId': 'f02',
+        'name': 'report.pdf',
+        'mimeType': 'application/pdf',
+        'size': 102400,
+        'isImage': false,
+      });
+    expect(t.items, hasLength(2));
+    final img = t.items.first as AgentFileItem;
+    expect((img.fileId, img.name, img.mimeType, img.size, img.isImage, img.caption),
+        ('f01', 'chart.png', 'image/png', 4096, true, 'Sales chart'));
+    final doc = t.items.last as AgentFileItem;
+    expect((doc.fileId, doc.name, doc.isImage, doc.caption), ('f02', 'report.pdf', false, ''));
+  });
 }

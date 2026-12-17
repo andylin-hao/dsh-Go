@@ -115,7 +115,16 @@ class _A11yRestoreSheetState extends ConsumerState<A11yRestoreSheet> {
                   Text(l10n.a11yRestoreForceStop, style: Theme.of(context).textTheme.bodySmall),
                   const SizedBox(height: 20),
                   if (keeper.granted)
-                    Text(status.enabled ? l10n.phoneEnabled : l10n.phoneDisabled)
+                    SwitchListTile(
+                      key: const Key('a11y-restore-sheet-switch'),
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(l10n.a11yRestoreTitle),
+                      subtitle: Text(keeper.enabled && status.enabled ? l10n.phoneEnabled : l10n.phoneDisabled),
+                      value: keeper.enabled,
+                      onChanged: status.ready
+                          ? (on) => unawaited(ref.read(phoneProvider.notifier).setA11yKeeperEnabled(on))
+                          : null,
+                    )
                   else ...[
                     FilledButton(
                       key: const Key('a11y-restore-grant'),
